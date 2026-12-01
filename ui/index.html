@@ -61,7 +61,7 @@
       <div class="cf-toolbar">
         <button id="btn-left" class="tb-btn tb-btn--sm" type="button" aria-controls="search-panel" aria-expanded="true">搜尋</button>
         <div id="phase-pick" class="cf-phase-controls">
-          <div class="tb-seg" role="group" aria-label="開機階段">
+          <div class="tb-seg" role="group" aria-label="開機階段" title="跳到該階段（不清空畫布）；Shift＋點選＝只看這個階段">
             <button class="tb-seg__btn" type="button" data-phase="" aria-pressed="true">全部</button>
             <button class="tb-seg__btn" type="button" data-phase="SEC" aria-pressed="false">SEC</button>
             <button class="tb-seg__btn" type="button" data-phase="PEI" aria-pressed="false">PEI</button>
@@ -69,7 +69,7 @@
             <button class="tb-seg__btn" type="button" data-phase="BDS" aria-pressed="false">BDS</button>
           </div>
           <button class="tb-btn tb-btn--sm" type="button" data-phase="SMM" aria-pressed="false"
-            aria-label="SMM（系統管理模式）" title="系統管理模式的模組清單">SMM 模式</button>
+            aria-label="SMM（系統管理模式）" title="跳到系統管理模式的模組清單；Shift＋點選＝只看 SMM">SMM 模式</button>
         </div>
         <button id="btn-filters" class="tb-btn tb-btn--sm" type="button" aria-controls="filters" aria-expanded="true">篩選</button>
         <button id="btn-back" class="tb-btn tb-btn--sm" type="button" title="復原（Ctrl+Z）" disabled><i data-tb-icon="history"></i>復原</button>
@@ -79,7 +79,7 @@
           <button class="tb-seg__btn" type="button" data-pointer="select" aria-pressed="false" title="拖曳空白處框選節點">框選</button>
         </div>
         <span class="tb-spacer"></span>
-        <button id="btn-right" class="tb-btn tb-btn--sm" type="button" aria-controls="detail" aria-expanded="false" disabled>細節</button>
+        <button id="btn-right" class="tb-btn tb-btn--sm" type="button" aria-controls="detail" aria-expanded="false" title="細節面板（Enter 開啟）" disabled>細節</button>
         <details class="cf-menu">
           <summary class="tb-btn tb-btn--sm">更多 <span aria-hidden="true">▾</span></summary>
           <div class="cf-menu-popover">

@@ -23,7 +23,7 @@
     phase: '', span: {}, selected: '', preview: null, indexed: false, graphQueries: false, bootPaths: false, pageSize: 10, mode: 'tree' };
   var history = [], redoHistory = [], HISTORY_MAX = 40;
   var cy = null, graphEpoch = 0, pendingExpand = Object.create(null);
-  var detailNode = null, detailEdge = null, detailTab = 'summary', detailRevision = 0;
+  var detailNode = null, detailEdge = null, detailTab = 'summary', detailRevision = 0, detailWanted = false;
   var relationPage = null, activeBulk = null, pathPanel = null;
 
   function esc(s) {
@@ -171,7 +171,8 @@
 
   function visibleGraph() { return cy.elements().filter(':visible'); }
 
-  function viewWidth() { return cy.width() - (window.innerWidth > 700 ? $('detail').offsetWidth : 0); }
+  // On wide screens the detail panel sits beside the graph, so the whole canvas is visible.
+  function viewWidth() { return cy.width(); }
   function viewHeight() { return cy.height() - (window.innerWidth <= 700 ? $('detail').offsetHeight : 0); }
 
   function fitGraph() {
@@ -182,6 +183,41 @@
     var zoom = Math.max(cy.minZoom(), Math.min(1.1, (width - 48) / bb.w, (height - 48) / bb.h));
     cy.viewport({ zoom: zoom, pan: { x: width / 2 - (bb.x1 + bb.x2) * zoom / 2,
       y: height / 2 - (bb.y1 + bb.y2) * zoom / 2 } });
+  }
+
+  // The rendered area that is not covered by the floating zoom tools or the bottom detail sheet.
+  function visibleArea() {
+    var tools = document.querySelector('.cf-viewport-tools');
+    var bottom = viewHeight() - (tools ? tools.offsetHeight + 20 : 0);
+    return { x1: 12, y1: 12, x2: Math.max(60, viewWidth() - 12), y2: Math.max(60, bottom) };
+  }
+
+  // Bring an expanded node and its new children into view. Pans as little as possible; zooms out only
+  // when the group does not fit, and never below a readable zoom (then the anchor end stays in view).
+  function revealNodes(eles, direction) {
+    eles = eles.filter(':visible');
+    if (!eles.length) { return; }
+    var bb = eles.boundingBox(), area = visibleArea(), zoom = cy.zoom(), pan = cy.pan();
+    var aw = area.x2 - area.x1, ah = area.y2 - area.y1;
+    var fit = Math.min(aw / bb.w, ah / bb.h);
+    if (fit < zoom) { zoom = Math.max(cy.minZoom(), Math.min(zoom, Math.max(0.5, fit))); }
+    function axis(lo, hi, min, max, cur, preferEnd) {
+      var a = lo * zoom + cur, b = hi * zoom + cur;
+      if (b - a > max - min) { return preferEnd ? max - b + cur : min - a + cur; }
+      if (a < min) { return cur + min - a; }
+      if (b > max) { return cur + max - b; }
+      return cur;
+    }
+    if (zoom !== cy.zoom()) {
+      // Keep the view centre fixed while zooming out, then pan the group in.
+      var cx = (area.x1 + area.x2) / 2, cyy = (area.y1 + area.y2) / 2, old = cy.zoom();
+      pan = { x: cx - (cx - pan.x) * zoom / old, y: cyy - (cyy - pan.y) * zoom / old };
+    }
+    var next = { x: axis(bb.x1, bb.x2, area.x1, area.x2, pan.x, false),
+      y: axis(bb.y1, bb.y2, area.y1, area.y2, pan.y, direction === 'in') };
+    if (zoom === cy.zoom() && Math.abs(next.x - cy.pan().x) < 1 && Math.abs(next.y - cy.pan().y) < 1) { return; }
+    cy.stop();
+    cy.animate({ zoom: zoom, pan: next }, { duration: 260, easing: 'ease-out-quad' });
   }
 
   function compactRanks(nodes) {
@@ -361,7 +397,8 @@
     $('clear-hint').hidden = !empty || !state.indexed;
     updateSelectionBar();
     Array.prototype.forEach.call(document.querySelectorAll('#phase-pick [data-phase]'), function (b) {
-      b.setAttribute('aria-pressed', b.dataset.phase === state.phase ? 'true' : 'false');
+      var at = state.jumpPhase != null ? state.jumpPhase : state.phase;
+      b.setAttribute('aria-pressed', b.dataset.phase === at ? 'true' : 'false');
       b.disabled = !state.indexed;
     });
   }
@@ -383,6 +420,7 @@
     if (!cy.nodes().length || (kept && (kept.empty() || cy.elements().length === 1))) { return; }
     remember();
     state.phase = '';
+    state.jumpPhase = null;
     pref('cf.phase', state.phase);
     resetGraph(kept);
     if (kept) {
@@ -400,6 +438,7 @@
   function showView(phase, keepHistory, skipExpand) {
     if (!keepHistory) { remember(); }
     state.phase = phase || '';
+    state.jumpPhase = state.phase;
     pref('cf.phase', state.phase);
     resetGraph();
     if (!state.phase) {
@@ -422,6 +461,57 @@
     return skipExpand ? Promise.resolve() : expand('phase:' + state.phase, 0, true);
   }
 
+
+  // Phase buttons jump to a phase on the current canvas instead of starting over. Starting over (the old
+  // behaviour) is Shift+click, or what happens anyway when the canvas is empty.
+  function jumpToPhase(phase, only) {
+    phase = phase || '';
+    if (only || !cy.nodes().length) { return showView(phase); }
+    remember();
+    state.jumpPhase = phase;
+    if (pref('cf.jumpHint') !== '1') {
+      pref('cf.jumpHint', '1');
+      toast('階段按鈕會在目前畫面上跳到該階段，不會清空。要只看這個階段，請按住 Shift 再點。');
+    }
+    if (!phase) {
+      var added = [];
+      BOOT_PHASES.forEach(function (p) {
+        if (cy.getElementById('phase:' + p).empty()) { added.push('phase:' + p); addNode({ id: 'phase:' + p, kind: 'phase', name: p }); }
+      });
+      linkPhases();
+      var lead = BOOT_PHASES.map(function (p) { return cy.getElementById('phase:' + p); })
+        .filter(function (n) { return added.indexOf(n.id()) < 0; })[0];
+      placeNear(lead ? lead : cy.collection(), added, 'out');
+      applyFilters();
+      updateButtons();
+      fitGraph();
+      return Promise.resolve();
+    }
+    var id = 'phase:' + phase, node = cy.getElementById(id);
+    if (node.empty()) {
+      node = addNode({ id: id, kind: 'phase', name: phase });
+      linkPhases();
+      var neighbor = node.neighborhood('node');
+      placeNear(neighbor.nonempty() ? neighbor.first() : cy.collection(), [id], 'out');
+    }
+    node.removeClass('cf-hidden-node');
+    applyFilters();
+    select(id);
+    updateButtons();
+    if (state.expanded[id]) { revealNodes(node.union(node.outgoers('node')), 'out'); return Promise.resolve(); }
+    revealNodes(node);
+    return expand(id, 0, true);
+  }
+
+  // Connects boot phases that are both on the canvas (SEC → PEI → DXE → BDS).
+  function linkPhases() {
+    for (var i = 0; i < BOOT_PHASES.length - 1; i++) {
+      var a = 'phase:' + BOOT_PHASES[i], b = 'phase:' + BOOT_PHASES[i + 1];
+      if (cy.getElementById(a).nonempty() && cy.getElementById(b).nonempty()) {
+        addEdge({ src: a, dst: b, kind: 'next', confidence: 'exact' });
+      }
+    }
+  }
 
   // Marks where the picked phase starts (its node) and ends (a marker after the last dispatched module).
   function markPhase() {
@@ -489,7 +579,7 @@
     });
   }
 
-  function expand(id, offset, keepHistory) {
+  function expand(id, offset, keepHistory, skipReveal) {
     var anchor = cy.getElementById(id);
     if (anchor.empty() || pendingExpand[id]) { return Promise.resolve(); }
     var token = {}, epoch = graphEpoch, platform = state.platform;
@@ -526,6 +616,7 @@
       });
       placeNear(anchor, fresh, 'out');
       applyFilters();
+      if (!skipReveal) { revealNodes(anchor.union(cy.collection(fresh.map(function (f) { return cy.getElementById(f)[0]; }))), 'out'); }
       refreshPath();
       if (detailNode && detailNode.id === id && detailTab === 'summary') { renderSummary(); }
       if (!r.nodes.length && !offset) { toast('這個階段沒有模組。'); }
@@ -633,9 +724,13 @@
     if (state.expanded[d.id]) { collapse(d.id); } else { expand(d.id); }
   }
 
-  function setInspectorOpen(open) {
+  // wanted: the user asked for the panel (細節, Enter, a search preview). It then follows the selection
+  // until closed. A plain click only selects, so the canvas does not jump.
+  function setInspectorOpen(open, wanted) {
+    if (wanted != null) { detailWanted = wanted; }
     var available = !!(detailNode || detailEdge);
     $('detail').hidden = !open || !available;
+    document.querySelector('.cf-workspace').classList.toggle('cf-detail-open', !$('detail').hidden);
     $('btn-right').disabled = !available;
     $('btn-right').setAttribute('aria-expanded', String(!$('detail').hidden));
   }
@@ -673,7 +768,7 @@
     if (node.nonempty() && !options.preserveSelection) { node.select(); }
     if (state.keepPath) { highlightCrumb(); } else { updatePath(id); }
     renderInspectorHeading();
-    setInspectorOpen(true);
+    setInspectorOpen(detailWanted || !!state.preview || !!options.open || !!options.tab);
     showInspectorTab(options.tab || 'summary');
     updateButtons();
     if (detailNode.kind === 'fv') { return; }
@@ -780,7 +875,7 @@
       // A double click arrives as two clicks first: the node is already shown, don't load it again.
       state.keepPath = true;
       highlightCrumb();
-      setInspectorOpen(true);
+      if (trim) { setInspectorOpen(true); }
     } else { select(id, preview, { keepPath: true }); }
     centerNode(cy.getElementById(id));
     if (shortened) { $('crumbs').querySelectorAll('button[data-id]')[index].focus({ preventScroll: true }); }
@@ -1049,6 +1144,7 @@
     state.preview = null;
     var owner = neighborhood ? NEIGHBOR_OWNER + node.id : undefined;
     if (neighborhood) { state.neighborhoods[node.id] = true; }
+    var added = anchor;
     sides.forEach(function (side) {
       var fresh = [], inbound = side.direction === 'in';
       cy.batch(function () {
@@ -1062,8 +1158,10 @@
         });
       });
       placeNear(anchor, fresh, side.direction);
+      fresh.forEach(function (f) { added = added.union(cy.getElementById(f)); });
     });
     applyFilters();
+    revealNodes(added, sides.length === 1 ? sides[0].direction : 'out');
     refreshPath();
     refreshInspectorActions();
     updateButtons();
@@ -1539,6 +1637,8 @@
       }
       width = nextWidth;
       height = nextHeight;
+      var picked = state.selected && cy.getElementById(state.selected);
+      if (picked && picked.nonempty()) { revealNodes(picked); }
     }).observe(graph);
   }
 
@@ -1565,10 +1665,15 @@
     cy = cytoscape({ container: $('graph'), style: graphStyle(), minZoom: 0.1, maxZoom: 3, wheelSensitivity: 0.15,
       boxSelectionEnabled: false });
     // One click shows details, a double-click expands or collapses. Markers ("load more", "end") act on one click.
+    cy.on('tap', function () {
+      // Leave keyboard focus on the page, not on the last toolbar button, so Enter opens details.
+      var active = document.activeElement;
+      if (active && active !== document.body && !$('detail').contains(active)) { active.blur(); }
+    });
     cy.on('tap', 'node', function (ev) {
       var kind = ev.target.data('kind');
       if (kind === 'more' || kind === 'mark') { onTap(ev.target); }
-      else if (state.indexed && (ev.target.id() !== state.selected || $('detail').hidden)) { select(ev.target.id()); }
+      else if (state.indexed && ev.target.id() !== state.selected) { select(ev.target.id()); }
     });
     cy.on('dbltap', 'node', function (ev) {
       var kind = ev.target.data('kind');
@@ -1605,7 +1710,7 @@
     });
     $('phase-pick').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-phase]');
-      if (b && state.indexed) { showView(b.dataset.phase); }
+      if (b && state.indexed) { jumpToPhase(b.dataset.phase, ev.shiftKey); }
     });
     $('mode-pick').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-mode]');
@@ -1634,8 +1739,8 @@
       filter.hidden = open && !filter.hidden;
       updateSearchControls();
     });
-    $('btn-right').addEventListener('click', function () { setInspectorOpen($('detail').hidden); });
-    $('detail-close').addEventListener('click', function () { setInspectorOpen(false); $('btn-right').focus(); });
+    $('btn-right').addEventListener('click', function () { var open = $('detail').hidden; setInspectorOpen(open, open); });
+    $('detail-close').addEventListener('click', function () { setInspectorOpen(false, false); $('btn-right').focus(); });
     $('btn-pin-selection').addEventListener('click', function () { setPinned(selectedNodes(), true); });
     $('btn-unpin-selection').addEventListener('click', function () { setPinned(selectedNodes(), false); });
     $('btn-hide-selection').addEventListener('click', function () { hideNodes(selectedNodes()); });
@@ -1655,7 +1760,12 @@
         var menu = document.querySelector('.cf-menu[open]');
         if (menu) { menu.open = false; menu.querySelector('summary').focus(); }
         else if (document.body.classList.contains('cf-max') && !document.fullscreenElement) { setMax(false); }
-        else if (!$('detail').hidden) { setInspectorOpen(false); }
+        else if (!$('detail').hidden) { setInspectorOpen(false, false); }
+      }
+      if (!typing && ev.key === 'Enter' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && state.selected &&
+          !ev.target.closest('button, a, summary, [role="button"]') && !document.querySelector('dialog[open]')) {
+        ev.preventDefault();
+        setInspectorOpen(true, true);
       }
       if (!typing && (ev.ctrlKey || ev.metaKey) && !ev.altKey) {
         var key = ev.key.toLowerCase();
