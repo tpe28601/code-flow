@@ -398,7 +398,10 @@
       inspect: { tab: detailTab, open: !$('detail').hidden, edge: detailEdge && detailEdge.id,
         direction: relationPage && relationPage.direction },
       st: JSON.parse(JSON.stringify({ expandedBy: state.expandedBy, expanded: state.expanded, neighborhoods: state.neighborhoods,
-        path: state.path, keepPath: state.keepPath, phase: state.phase, span: state.span, selected: state.selected, preview: state.preview })) };
+        path: state.path, keepPath: state.keepPath, phase: state.phase, jumpPhase: state.jumpPhase == null ? null : state.jumpPhase,
+        span: state.span, selected: state.selected, preview: state.preview })),
+      // The log player's own state goes with the canvas, so Undo after tidying the trail can be tidied again.
+      log: { keep: $('log-keep').checked, added: Array.from(logState.added) } };
   }
 
   function remember(snap) {
@@ -432,6 +435,10 @@
       cy.add(snap.els);
     });
     Object.assign(state, snap.st);
+    if (snap.log) {
+      $('log-keep').checked = snap.log.keep;
+      logState.added = new Set(snap.log.added);
+    }
     pref('cf.phase', state.phase);
     applyFilters();
     cy.viewport({ zoom: snap.zoom, pan: snap.pan });
@@ -725,10 +732,10 @@
     layout();
   }
 
-  function collapse(id, neighborhood) {
+  function collapse(id, neighborhood, quiet) {
     var anchor = cy.getElementById(id);
     if (anchor.empty()) { return; }
-    remember();
+    if (!quiet) { remember(); }
     var removedOwner = neighborhood ? NEIGHBOR_OWNER + id : id;
     if (neighborhood) { delete state.neighborhoods[id]; }
     else { delete pendingExpand[id]; }
@@ -1027,10 +1034,11 @@
         ' aria-pressed="' + !!state.expanded[id] + '" title="它呼叫、用到的節點（和雙擊節點一樣）"' + (busy ? ' disabled' : ''));
     }
     if (related) {
-      var loading = !opened && activeBulk;
-      actions += detailButton('upstream', opened === 'in' ? '收合上游' : loading ? '載入中…' : '展開上游',
+      // While a direction is on its way both stay disabled; the one not yet open says 載入中….
+      var loading = !!activeBulk;
+      actions += detailButton('upstream', loading && opened !== 'in' ? '載入中…' : opened === 'in' ? '收合上游' : '展開上游',
         ' aria-pressed="' + (opened === 'in') + '" title="呼叫、使用它的節點"' + (loading ? ' disabled' : '')) +
-        detailButton('neighborhood', opened === 'both' ? '收合上下游一層' : loading ? '載入中…' : '展開上下游一層',
+        detailButton('neighborhood', loading && opened !== 'both' ? '載入中…' : opened === 'both' ? '收合上下游一層' : '展開上下游一層',
         ' aria-pressed="' + (opened === 'both') + '" title="上游和下游各一層"' + (loading ? ' disabled' : ''));
     }
     if (onCanvas) {
@@ -1247,8 +1255,8 @@
     syncRelationChecks();
   }
 
-  function addRelations(node, sides, neighborhood) {
-    remember();
+  function addRelations(node, sides, neighborhood, snap) {
+    remember(snap);
     var anchor = cy.getElementById(node.id), isNew = anchor.empty();
     if (isNew || !neighborhood) { anchor = addNode(node); }
     if (isNew) { placeNear(cy.collection(), [node.id], 'out'); }
@@ -1300,7 +1308,9 @@
     return read(0);
   }
 
-  function addAllRelations(directions, neighborhood) {
+  // replace: switching 上游 ↔ 上下游一層. The new direction is fetched first; only when it arrives is the
+  // old one closed and the new one drawn, as a single Undo step. A failed fetch leaves the old one as it was.
+  function addAllRelations(directions, neighborhood, replace) {
     if (activeBulk || !detailNode || detailNode.kind === 'fv') { return; }
     var node = detailNode, platform = state.platform, epoch = graphEpoch, revision = detailRevision, token = {};
     activeBulk = token;
@@ -1314,7 +1324,12 @@
     })).then(function (sides) {
       if (!isCurrent()) { return; }
       if (!sides.some(function (side) { return side.rows.length; })) { toast('沒有可加入的直接關係。'); return; }
-      addRelations(node, sides, neighborhood);
+      var snap = null;
+      if (replace && state.neighborhoods[node.id]) {
+        snap = snapshot();
+        collapse(node.id, true, true);
+      }
+      addRelations(node, sides, neighborhood, snap);
       var limited = sides.some(function (side) { return side.limited; });
       toast(limited ? '已加入目前服務可提供的直接關係。' : '已加入所有直接關係。');
     }).catch(function (err) {
@@ -2020,7 +2035,9 @@
       if (this.checked || !cy) { return; }
       var trail = cy.nodes('.cf-log-trail').map(function (n) { return n.id(); });
       if (!trail.length) { return; }
-      remember();
+      var snap = snapshot();
+      snap.log.keep = true;   // the box is already unticked here: Undo must bring it back ticked
+      remember(snap);
       dropLogNodes(trail);
       cy.nodes('.cf-log-seen').removeClass('cf-log-seen');
       applyFilters();
@@ -2539,8 +2556,8 @@
           // The pressed button closes what it opened; the other one switches over to its own direction.
           var mode = target.dataset.act === 'upstream' ? 'in' : 'both';
           var current = state.neighborhoods[id];
-          if (current) { collapse(id, true); }
-          if (current !== mode) { addAllRelations(mode === 'in' ? ['in'] : ['in', 'out'], mode); }
+          if (current === mode) { collapse(id, true); }
+          else { addAllRelations(mode === 'in' ? ['in'] : ['in', 'out'], mode, !!current); }
           break;
         case 'relations': showInspectorTab('relations'); break;
         case 'paths': showInspectorTab('paths'); break;
