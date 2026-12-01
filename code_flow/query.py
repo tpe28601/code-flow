@@ -521,7 +521,11 @@ class Flow:
             if item.get("line") and node.get("at"):
                 item["at"] = node["at"].rsplit(":", 1)[0] + f":{item['line']}"
             for cand in item.get("candidates", ()):
-                cand.update(nodes.get(cand["id"], {}))
+                brief = nodes.get(cand["id"], {"id": cand["id"]})
+                cand.update(brief)
+                cand["node"] = brief
+                if cand.get("line") and brief.get("at"):
+                    cand["at"] = brief["at"].rsplit(":", 1)[0] + f":{cand['line']}"   # where it prints, like item["at"]
         counts = {}
         for item in mapped:
             counts[item["kind"]] = counts.get(item["kind"], 0) + 1

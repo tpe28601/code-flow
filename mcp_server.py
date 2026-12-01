@@ -196,6 +196,8 @@ class Server:
             result = flow.map_log(args["log"], args.get("limit", 200))
             for item in result["lines"]:
                 item.pop("id", None)
+                for cand in item.get("candidates", ()):
+                    cand.pop("node", None)
             return result
         raise ToolError("UNKNOWN_TOOL", name)
 

@@ -10,7 +10,13 @@
     contains: '包含', dispatch: '派送', next: '下一階段', entry: '進入點', calls: '呼叫', calls_via_protocol: '經 Protocol 呼叫',
     registers: '註冊 callback', notify: '通知', smi_handler: 'SMI handler', implemented_by: '實作',
     fp_assign: '函式指標', installs: '安裝', locates: '取得', depends_on: 'DEPEX', reads_pcd: '讀 PCD',
-    writes_pcd: '寫 PCD', uses_table: '用到資料表', table_fn: '表內函式', parallel: '平行／獨立'
+    writes_pcd: '寫 PCD', uses_table: '用到資料表', table_fn: '表內函式', parallel: '平行／獨立',
+    log_loaded: '輸出前最近載入', log_phase: 'log 中於此階段載入'
+  };
+  // Lines the log player draws from timing alone, not from the index: never shown as real relations.
+  var LOG_EDGE_HELP = {
+    log_loaded: '索引裡找不到從開機流程走到這個函式的路徑。這條線只表示 log 印出這行之前，最近載入的是這個模組；函式不一定屬於它（可能來自共用函式庫，或別的模組註冊的 callback）。',
+    log_phase: '這個模組沒有排進 dispatch 順序（例如不在任何 FV）。這條線只表示 log 在這個開機階段載入了它。'
   };
   var UNRESOLVED_REASON = {
     call_through_variable: '透過變數（函式指標）呼叫，找不到被指定的函式',
@@ -96,6 +102,8 @@
       { selector: 'edge[confidence = "guess"]', style: { 'line-style': 'dotted', 'opacity': 0.55 } },
       { selector: 'edge:selected', style: { 'width': 3.5, 'overlay-color': cssVar('--tb-accent'), 'overlay-opacity': 0.18 } },
       { selector: '.cf-hidden, .cf-hidden-node', style: { 'display': 'none' } },
+      { selector: 'edge[kind = "log_loaded"], edge[kind = "log_phase"]', style: { 'line-style': 'dashed',
+        'line-dash-pattern': [2, 5], 'target-arrow-shape': 'none', 'opacity': 0.8 } },
       { selector: 'edge[kind = "dispatch"]', style: { 'line-style': 'dashed', 'line-color': cssVar('--cf-phase'),
         'target-arrow-color': cssVar('--cf-phase') } }
     ];
@@ -1389,7 +1397,9 @@
     $('detail-tabs').hidden = true;
     var sites = relationSites(detailEdge), evidence = sitesMarkup(sites);
     var levels = Array.from(new Set(sites.map(function (site) { return site.confidence; })));
-    $('detail-content').innerHTML = '<p>' + esc(path) + '</p>' + levels.map(function (level) {
+    $('detail-content').innerHTML = '<p>' + esc(path) + '</p>' +
+      (LOG_EDGE_HELP[detailEdge.kind] ? '<p class="tb-small cf-conf-help cf-conf-guess">' + esc(LOG_EDGE_HELP[detailEdge.kind]) + '</p>' : '') +
+      levels.map(function (level) {
       return CONFIDENCE_HELP[level] ? '<p class="tb-small cf-conf-help cf-conf-' + esc(level) + '">' + esc(CONFIDENCE_HELP[level]) + '</p>' : '';
     }).join('') +
       (evidence ? '<h3 class="cf-section__title">程式碼證據</h3>' + evidence :
@@ -1699,7 +1709,7 @@
 
   // ---- 開機 log 對照：一行一行看 log，畫布標出那一行是哪裡印的 ----
   var LOG_ROW = 20, LOG_MAX_BYTES = 24 * 1024 * 1024;
-  var logState = { lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, platform: '' };
+  var logState = { lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, platform: '' };
 
   function logOpen() { return !$('log-panel').hidden; }
 
@@ -1707,7 +1717,7 @@
     $('log-panel').hidden = !open;
     $('btn-log').setAttribute('aria-pressed', String(open));
     if (open && !logState.lines.length) { showLogInput(true); }
-    if (!open) { clearLogMarks(); }
+    if (!open) { logState.token++; clearLogMarks(); }   // a route still on its way must not move the canvas
   }
 
   function showLogInput(show) {
@@ -1718,10 +1728,12 @@
   function loadLogText(text) {
     if (!state.platform || !state.indexed) { toast('請先選一個已索引的平台。'); return; }
     if (!text || !text.trim()) { return; }
-    var platform = state.platform, token = ++logState.token;
+    // Its own counter: stepping through the old log while this one is mapped must not discard the result.
+    var platform = state.platform, token = ++logState.loadToken, before = $('log-stats').textContent;
     $('log-stats').textContent = '比對中…';
     api('/api/logmap', null, { platform: platform, text: text }).then(function (r) {
-      if (token !== logState.token || platform !== state.platform) { return; }
+      if (token !== logState.loadToken || platform !== state.platform) { return; }
+      logState.token++;
       clearLogMarks();
       logState.lines = text.split(/\r?\n/);
       if (logState.lines.length && logState.lines[logState.lines.length - 1] === '') { logState.lines.pop(); }
@@ -1744,7 +1756,7 @@
       if (first) { gotoLogLine(first.n); }
       $('log-view').focus();
     }).catch(function (err) {
-      if (token === logState.token) { $('log-stats').textContent = ''; showError(err); }
+      if (token === logState.loadToken) { $('log-stats').textContent = before; showError(err); }
     });
   }
 
@@ -1761,7 +1773,7 @@
     var node = item.node || {}, at = item.at || node.at || '';
     var label = item.kind === 'load' ? '載入 ' + (node.name || '') : (item.kind === 'assert' ? 'ASSERT → ' : '→ ') + (node.name || '');
     return label + (item.kind !== 'load' && at ? '（' + at.split('/').pop() + '）' : '') +
-      (item.sure === false ? ' ?' : '');
+      (item.picked ? '（手選）' : item.sure === false ? ' ?' : '');
   }
 
   function renderLogRows() {
@@ -1818,7 +1830,22 @@
     return null;
   }
 
-  function gotoLogLine(n, override) {
+  // The user picked another candidate for a line: it becomes that line's answer for the list, the canvas
+  // and the unmatched lines after it; the previous answer joins the other candidates.
+  function pickLogCandidate(item, index) {
+    var c = item.candidates[index], node = item.node || { id: item.id };
+    item.candidates[index] = { id: item.id, line: item.line, at: item.at, node: node, name: node.name,
+      module: node.module, kind: node.kind, phase: node.phase };
+    item.id = c.id;
+    item.line = c.line;
+    item.at = c.at;
+    item.node = c.node || { id: c.id, kind: c.kind, name: c.name, module: c.module, phase: c.phase };
+    item.picked = true;
+    gotoLogLine(item.n);
+    $('log-view').focus();   // the clicked button is gone after the redraw: keep ↑／↓ working
+  }
+
+  function gotoLogLine(n) {
     logState.at = n;
     scrollLogTo(n);
     renderLogRows();
@@ -1830,14 +1857,14 @@
       alt.textContent = shown ? '第 ' + n + ' 行對不到程式碼，畫布停在第 ' + shown.n + ' 行的位置。' : '第 ' + n + ' 行對不到程式碼。';
     } else if (item.candidates && item.candidates.length) {
       alt.hidden = false;
-      alt.innerHTML = (item.sure === false ? '這段文字不只一個地方會印，' : '') + '其他可能：' + item.candidates.map(function (c, i) {
+      alt.innerHTML = (item.picked ? '已改看你選的函式，' : item.sure === false ? '這段文字不只一個地方會印，' : '') + '其他可能：' + item.candidates.map(function (c, i) {
         // Same-named functions live in different modules: show the module so the choices differ.
         return '<button type="button" data-alt="' + i + '" title="' + esc(c.at || '') + '">' + esc(c.name || c.id) +
           (c.module ? '<span class="cf-sub">（' + esc(c.module) + '）</span>' : '') + '</button>';
       }).join('、') + (item.more ? '（還有 ' + item.more + ' 個）' : '');
     } else { alt.hidden = true; }
     if (!shown) { return; }
-    showLogTarget(override || shown.node || { id: shown.id }, shown);
+    showLogTarget(shown.node || { id: shown.id }, shown);
   }
 
   function bootRoute(node, phase) {
@@ -1852,25 +1879,26 @@
 
   function showLogTarget(node, item) {
     var token = ++logState.token, platform = state.platform;
+    if (!logOpen()) { return; }
     var phase = (item.module && cy.getElementById(item.module).data('phase')) || node.phase || item.phase || '';
     phase = phase === 'SMM' || BOOT_PHASES.indexOf(phase) >= 0 ? phase : '';
     bootRoute(node, phase).then(function (route) {
-      // No call path reaches the function (callbacks, function pointers): hang it under the module that
-      // was loading at that point of the log instead of leaving it alone on the canvas.
+      // No call path reaches the function (callbacks, function pointers): show it next to the module that
+      // was loaded last before this line, with a dotted "輸出前最近載入" line that claims nothing about ownership.
       var owner = item.module;
       if (!route && phase && cy.getElementById('phase:' + phase).nonempty() && (!owner || owner === node.id)) {
         // A module the dispatch order does not place (no FV / no path): tie it to its phase.
-        return { nodes: [{ id: 'phase:' + phase }, node], edges: [{ src: 'phase:' + phase, dst: node.id, kind: 'dispatch',
-          confidence: 'heuristic', at: '', code: '' }] };
+        return { nodes: [{ id: 'phase:' + phase }, node], edges: [{ src: 'phase:' + phase, dst: node.id, kind: 'log_phase',
+          confidence: 'guess', at: '', code: '' }] };
       }
       if (route || !owner || owner === node.id) { return route; }
       return bootRoute({ id: owner }, phase).then(function (base) {
         if (!base) { return null; }
-        return { nodes: base.nodes.concat([node]), edges: base.edges.concat([{ src: owner, dst: node.id, kind: 'contains',
-          confidence: 'heuristic', at: '', code: '' }]) };
+        return { nodes: base.nodes.concat([node]), edges: base.edges.concat([{ src: owner, dst: node.id, kind: 'log_loaded',
+          confidence: 'guess', at: '', code: '' }]) };
       });
     }).then(function (route) {
-      if (token !== logState.token || platform !== state.platform) { return; }
+      if (token !== logState.token || platform !== state.platform || !logOpen()) { return; }
       var ids = route ? route.nodes.map(function (n) { return n.id; }) : [node.id];
       cy.batch(function () {
         var neighbor = cy.collection();
@@ -1945,7 +1973,7 @@
     });
     $('log-alt').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-alt]'), item = logState.map[logState.at];
-      if (b && item) { showLogTarget(item.candidates[+b.dataset.alt], item); }
+      if (b && item && item.candidates[+b.dataset.alt]) { pickLogCandidate(item, +b.dataset.alt); }
     });
     // Keys work anywhere in the panel (after pressing 上一行／下一行 too), except while typing.
     $('log-panel').addEventListener('keydown', function (ev) {
