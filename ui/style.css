@@ -75,6 +75,7 @@ body.cf { margin: 0; height: 100vh; display: flex; flex-direction: column; backg
 .cf-crumbs button { background: none; border: 0; color: var(--tb-accent); cursor: pointer; font: inherit; padding: 0 2px; user-select: none; }
 .cf-crumbs button[aria-current="location"] { text-decoration: underline; text-underline-offset: .18em; }
 .cf-crumb-label { margin-inline-end: 6px; }
+.cf-crumb-log { font-style: italic; color: var(--tb-muted); }
 
 .cf-results { flex: 0 1 auto; min-height: 0; list-style: none; margin: var(--tb-space-2) 0; padding: 0; overflow: auto; }
 .cf-results:empty { display: none; }

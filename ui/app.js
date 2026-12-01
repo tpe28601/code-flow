@@ -13,6 +13,7 @@
     writes_pcd: '寫 PCD', uses_table: '用到資料表', table_fn: '表內函式', parallel: '平行／獨立',
     log_loaded: '輸出前最近載入', log_phase: 'log 中於此階段載入'
   };
+  function isLogEdge(edge) { return !!LOG_EDGE_HELP[edge.data('kind')]; }
   // Lines the log player draws from timing alone, not from the index: never shown as real relations.
   var LOG_EDGE_HELP = {
     log_loaded: '索引裡找不到從開機流程走到這個函式的路徑。這條線只表示 log 印出這行之前，最近載入的是這個模組；函式不一定屬於它（可能來自共用函式庫，或別的模組註冊的 callback）。',
@@ -860,7 +861,9 @@
       var node = list[i];
       if (node.data('kind') === 'phase') { endpoint = node.id(); break; }
       var incoming = node.incomers('edge').filter(function (edge) {
-        return edge.visible() && edge.data('kind') !== 'next' && edge.data('kind') !== 'parallel' && edge.source().id() !== node.id();
+        // Log timing lines are not code paths: the breadcrumb must not walk back along them.
+        return edge.visible() && edge.data('kind') !== 'next' && edge.data('kind') !== 'parallel' && !isLogEdge(edge) &&
+          edge.source().id() !== node.id();
       });
       if (i && !incoming.length && !endpoint) { endpoint = node.id(); }
       incoming.forEach(function (edge) {
@@ -922,12 +925,24 @@
     if (state.path.length === 1 && state.preview) {
       context = [state.preview.phase, state.preview.module].filter(function (part) { return part && part !== state.preview.name; }).join(' › ');
     }
-    el.innerHTML = '<span class="cf-crumb-label">' + label + '</span>' + (context ? esc(context) + ' › ' : '') + state.path.map(function (id) {
+    el.innerHTML = '<span class="cf-crumb-label">' + label + '</span>' + (context ? esc(context) + ' › ' : '') + state.path.map(function (id, i) {
       var node = cy.getElementById(id);
       var name = node.nonempty() ? node.data('name') : (state.preview && state.preview.name) || id;
-      return '<button type="button" data-id="' + esc(id) + '" title="單擊定位，雙擊截短路徑">' + esc(name) + '</button>';
-    }).join(' › ');
+      return crumbJoint(i ? state.path[i - 1] : null, id) +
+        '<button type="button" data-id="' + esc(id) + '" title="單擊定位，雙擊截短路徑">' + esc(name) + '</button>';
+    }).join('');
     highlightCrumb();
+  }
+
+  // ' › ' between two crumbs, or a marked joint when only a log timing line links them (log player).
+  function crumbJoint(from, to) {
+    if (!from) { return ''; }
+    var edges = cy.getElementById(from).edgesTo(cy.getElementById(to));
+    var log = edges.filter(isLogEdge);
+    if (!log.length || log.length < edges.length) { return ' › '; }
+    var kind = log[0].data('kind');
+    return ' <span class="cf-crumb-log" title="' + esc(LOG_EDGE_HELP[kind]) + '">⋯ ' +
+      (kind === 'log_phase' ? 'log 中於此階段載入' : '最近載入') + ' ⋯</span> ';
   }
 
   function navigateCrumb(id, trim) {
@@ -1709,7 +1724,7 @@
 
   // ---- 開機 log 對照：一行一行看 log，畫布標出那一行是哪裡印的 ----
   var LOG_ROW = 20, LOG_MAX_BYTES = 24 * 1024 * 1024;
-  var logState = { lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, platform: '' };
+  var logState = { lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, stats: '', platform: '' };
 
   function logOpen() { return !$('log-panel').hidden; }
 
@@ -1729,7 +1744,7 @@
     if (!state.platform || !state.indexed) { toast('請先選一個已索引的平台。'); return; }
     if (!text || !text.trim()) { return; }
     // Its own counter: stepping through the old log while this one is mapped must not discard the result.
-    var platform = state.platform, token = ++logState.loadToken, before = $('log-stats').textContent;
+    var platform = state.platform, token = ++logState.loadToken;
     $('log-stats').textContent = '比對中…';
     api('/api/logmap', null, { platform: platform, text: text }).then(function (r) {
       if (token !== logState.loadToken || platform !== state.platform) { return; }
@@ -1744,7 +1759,7 @@
       logState.platform = platform;
       logState.at = -1;
       var counts = r.counts || {};
-      $('log-stats').textContent = '共 ' + r.total + ' 行，對到 ' + r.matched + ' 行（模組載入 ' + (counts.load || 0) +
+      logState.stats = $('log-stats').textContent = '共 ' + r.total + ' 行，對到 ' + r.matched + ' 行（模組載入 ' + (counts.load || 0) +
         '、訊息 ' + (counts.string || 0) + (counts.assert ? '、ASSERT ' + counts.assert : '') + '）' +
         (r.truncated ? '，太長只比對了前段' : '');
       showLogInput(false);
@@ -1756,7 +1771,10 @@
       if (first) { gotoLogLine(first.n); }
       $('log-view').focus();
     }).catch(function (err) {
-      if (token === logState.loadToken) { $('log-stats').textContent = before; showError(err); }
+      // Only the newest request of this platform reports: keep the last good result and say this one failed.
+      if (token !== logState.loadToken || platform !== state.platform) { return; }
+      $('log-stats').textContent = (logState.stats ? logState.stats + '。' : '') + '新的 log 比對失敗';
+      showError(err);
     });
   }
 
@@ -2296,6 +2314,8 @@
       state.platform = this.value;
       state.indexed = false;
       logState.token++;
+      logState.loadToken++;
+      logState.stats = '';
       logState.lines = []; logState.map = {}; logState.order = []; logState.visible = []; logState.at = -1;
       $('log-view').hidden = true; $('log-empty').hidden = false; $('log-alt').hidden = true; $('log-stats').textContent = '';
       clearInspector();
