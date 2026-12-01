@@ -4,10 +4,10 @@
 
   var KIND_LABEL = {
     phase: '階段', module: '模組', library: 'Library', function: '函式', protocol: 'Protocol', ppi: 'PPI',
-    guid: 'GUID', event: '事件', smi: 'SMI', pcd: 'PCD', more: '更多', mark: '標記'
+    guid: 'GUID', event: '事件', smi: 'SMI', pcd: 'PCD', table: '資料表', fv: '韌體卷', more: '更多', mark: '標記'
   };
   var EDGE_LABEL = {
-    contains: '包含', next: '下一階段', entry: '進入點', calls: '呼叫', calls_via_protocol: '經 Protocol 呼叫',
+    contains: '包含', dispatch: '派送', next: '下一階段', entry: '進入點', calls: '呼叫', calls_via_protocol: '經 Protocol 呼叫',
     registers: '註冊 callback', notify: '通知', smi_handler: 'SMI handler', implemented_by: '實作',
     fp_assign: '函式指標', installs: '安裝', locates: '取得', depends_on: 'DEPEX', reads_pcd: '讀 PCD',
     writes_pcd: '寫 PCD', uses_table: '用到資料表', table_fn: '表內函式'
@@ -17,10 +17,12 @@
   var PHASES = ['SEC', 'PEI', 'DXE', 'SMM', 'BDS'];
 
   var $ = function (id) { return document.getElementById(id); };
-  var state = { platform: '', expandedBy: {}, expanded: {}, hiddenKinds: {}, hiddenConf: {}, path: [], childOrder: {},
-    phase: '', span: {}, selected: '', pathOnly: false, pageSize: 50, mode: 'tree' };
+  var state = { platform: '', expandedBy: {}, expanded: {}, hiddenKinds: {}, hiddenConf: {}, path: [],
+    phase: '', span: {}, selected: '', preview: null, indexed: false, graphQueries: false, bootPaths: false, pageSize: 10, mode: 'tree' };
   var history = [], HISTORY_MAX = 40;
-  var cy = null;
+  var cy = null, graphEpoch = 0, pendingExpand = Object.create(null);
+  var detailNode = null, detailEdge = null, detailTab = 'summary', detailRevision = 0;
+  var relationPage = null, activeBulk = null, pathPanel = null;
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -43,7 +45,7 @@
   function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 
   function graphStyle() {
-    var kinds = ['phase', 'module', 'library', 'function', 'protocol', 'ppi', 'guid', 'event', 'smi', 'pcd', 'more'];
+    var kinds = ['phase', 'module', 'library', 'function', 'protocol', 'ppi', 'guid', 'event', 'smi', 'pcd', 'table', 'fv', 'more'];
     var text = cssVar('--tb-text'), surface = cssVar('--tb-surface'), muted = cssVar('--tb-muted');
     var style = [
       { selector: 'node', style: {
@@ -53,6 +55,7 @@
         'font-family': cssVar('--tb-font') || 'sans-serif' } },
       { selector: 'node[?expanded]', style: { 'border-width': 3, 'background-color': cssVar('--tb-surface-2') } },
       { selector: 'node:selected', style: { 'overlay-color': cssVar('--tb-accent'), 'overlay-opacity': 0.18, 'overlay-padding': 6 } },
+      { selector: 'node[?pinned]', style: { 'border-style': 'double', 'border-width': 5 } },
       { selector: 'edge', style: {
         'width': 1.6, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle', 'arrow-scale': 0.9,
         'line-color': muted, 'target-arrow-color': muted, 'label': 'data(label)', 'font-size': 9,
@@ -60,10 +63,10 @@
         'text-background-padding': 2, 'text-rotation': 'autorotate' } },
       { selector: 'edge[confidence = "rule"]', style: { 'line-style': 'dashed' } },
       { selector: 'edge[confidence = "guess"]', style: { 'line-style': 'dotted', 'opacity': 0.55 } },
-      { selector: '.cf-hidden', style: { 'display': 'none' } },
-      // Invisible edges that stack many siblings into rows (see wrapChildren); dagre still lays them out.
-      { selector: 'edge[kind = "wrap"]', style: { 'opacity': 0, 'events': 'no', 'label': '' } },
-      { selector: '.cf-offpath', style: { 'display': 'none' } }
+      { selector: 'edge:selected', style: { 'width': 3.5, 'overlay-color': cssVar('--tb-accent'), 'overlay-opacity': 0.18 } },
+      { selector: '.cf-hidden, .cf-hidden-node', style: { 'display': 'none' } },
+      { selector: 'edge[kind = "dispatch"]', style: { 'line-style': 'dashed', 'line-color': cssVar('--cf-phase'),
+        'target-arrow-color': cssVar('--cf-phase') } }
     ];
     kinds.forEach(function (k) {
       style.push({ selector: 'node[kind = "' + k + '"]', style: { 'border-color': cssVar('--cf-' + k) } });
@@ -83,7 +86,7 @@
         'text-valign': 'bottom', 'text-margin-y': 5, 'text-max-width': 130, 'font-size': 10, 'border-width': 2,
         'border-color': surface, 'text-background-color': cssVar('--tb-bg'), 'text-background-opacity': 0.75,
         'text-background-padding': 1 } });
-      kinds.concat(['mark', 'table']).forEach(function (k) {
+      kinds.concat(['mark']).forEach(function (k) {
         var c = cssVar('--cf-' + k);
         if (c) { style.push({ selector: 'node[kind = "' + k + '"]', style: { 'background-color': c } }); }
       });
@@ -108,6 +111,7 @@
   function label(n, badge) {
     if (n.kind === 'mark' || n.kind === 'more') { return n.name; }
     badge = badge || n.badge;
+    if (n.kind === 'fv') { return (n.expanded ? '▾ ' : '▸ ') + n.name + '\n' + n.count + ' 個模組'; }
     var sub = n.kind === 'function' && n.module ? '\n' + n.module : (n.kind === 'module' && n.seq ? '\n#' + n.seq + (n.fv ? ' · ' + n.fv : '') : '');
     return (n.expanded ? '▾ ' : '▸ ') + (n.kind === 'phase' ? '' : '[' + (KIND_LABEL[n.kind] || n.kind) + '] ') + n.name + sub +
       (badge ? '\n' + badge : '');
@@ -115,74 +119,184 @@
 
   function addNode(n, expander) {
     var existing = cy.getElementById(n.id);
-    if (existing.nonempty()) { return existing; }
-    var ele = cy.add({ group: 'nodes', data: Object.assign({}, n, { label: label(n) }) });
-    if (expander) { (state.expandedBy[n.id] = state.expandedBy[n.id] || []).push(expander); }
-    return ele;
+    if (expander && n.id !== expander) {
+      var owners = state.expandedBy[n.id] = state.expandedBy[n.id] || [];
+      if (owners.indexOf(expander) < 0) { owners.push(expander); }
+    }
+    if (existing.nonempty()) {
+      if (!expander) { existing.data('standalone', true); }
+      if (n.seq && !existing.data('seq')) {
+        existing.data({ seq: n.seq, fv: n.fv });
+        relabel(existing);
+      }
+      return existing;
+    }
+    return cy.add({ group: 'nodes', data: Object.assign({}, n, { label: label(n), standalone: !expander }) });
   }
 
   function relabel(node) {
     if (node.nonempty()) { node.data('label', label(node.data())); }
-    if (state.phase && node.id() === 'phase:' + state.phase) { markPhase(); }
   }
 
-  function addEdge(e) {
-    var id = e.src + '>' + e.dst + '>' + e.kind;
-    if (cy.getElementById(id).nonempty()) { return; }
-    cy.add({ group: 'edges', data: { id: id, source: e.src, target: e.dst, kind: e.kind, confidence: e.confidence || 'exact',
-      label: (e.kind === 'next' || e.kind === 'contains') ? '' : (EDGE_LABEL[e.kind] || e.kind), at: e.at || '', code: e.code || '' } });
+  function relationSites(data) {
+    return data.sites || [{ at: data.at || '', code: data.code || '', confidence: data.confidence || 'exact',
+      owners: data.owners || [], standalone: data.standalone !== false && !(data.owners || []).length }];
   }
 
-  // Many siblings in one dagre rank make a line thousands of pixels wide, and fitting it shrinks
-  // everything to a thin strip. Past WRAP_AT children, invisible edges chain child i-COLS -> child i,
-  // so dagre stacks them COLS per row under the parent.
-  var WRAP_AT = 8, WRAP_COLS = 6;
+  function addEdge(e, owner) {
+    return mergeEdge(e.src, e.dst, e.kind, [{ at: e.at || '', code: e.code || '', confidence: e.confidence || 'exact',
+      owners: owner ? [owner] : [], standalone: !owner }]);
+  }
 
-  function wrapChildren(id) {
-    cy.edges().filter(function (e) { return e.data('kind') === 'wrap' && e.data('owner') === id; }).remove();
-    if (state.mode === 'graph') { return; }
-    var kids = (state.childOrder[id] || []).filter(function (k) { return cy.getElementById(k).nonempty(); });
-    kids.forEach(function (k, i) {
-      if (kids.length > WRAP_AT && i >= WRAP_COLS) {
-        cy.add({ group: 'edges', data: { id: 'wrap:' + id + ':' + i, source: kids[i - WRAP_COLS], target: k,
-          kind: 'wrap', owner: id, confidence: 'exact', label: '' } });
+  function mergeEdge(src, dst, kind, sites) {
+    var id = JSON.stringify([src, dst, kind]), edge = cy.getElementById(id);
+    if (edge.empty()) {
+      edge = cy.add({ group: 'edges', data: { id: id, source: src, target: dst, kind: kind, sites: [], confidence: 'exact', label: '' } });
+    }
+    var merged = new Map();
+    edge.data('sites').concat(sites).forEach(function (site) {
+      var key = JSON.stringify([site.at, site.code, site.confidence]);
+      var previous = merged.get(key);
+      var owners = previous ? Array.from(new Set(previous.owners.concat(site.owners))) : site.owners;
+      merged.set(key, Object.assign({}, site, { owners: owners, standalone: site.standalone || !!(previous && previous.standalone) }));
+    });
+    edge.data('sites', Array.from(merged.values()));
+    return edge;
+  }
+
+  function visibleGraph() { return cy.elements().filter(':visible'); }
+
+  function viewWidth() { return cy.width() - (window.innerWidth > 700 ? $('detail').offsetWidth : 0); }
+  function viewHeight() { return cy.height() - (window.innerWidth <= 700 ? $('detail').offsetHeight : 0); }
+
+  function fitGraph() {
+    var elements = visibleGraph().not('edge[kind = "wrap"]');
+    if (!elements.nodes().length) { return; }
+    var bb = elements.boundingBox();
+    var width = Math.max(80, viewWidth()), height = Math.max(80, viewHeight());
+    var zoom = Math.max(cy.minZoom(), Math.min(1.1, (width - 48) / bb.w, (height - 48) / bb.h));
+    cy.viewport({ zoom: zoom, pan: { x: width / 2 - (bb.x1 + bb.x2) * zoom / 2,
+      y: height / 2 - (bb.y1 + bb.y2) * zoom / 2 } });
+  }
+
+  function compactRanks(nodes) {
+    var locked = nodes.filter(function (node) { return node.locked(); }).map(function (node) { return node.boundingBox(); });
+    var ranks = new Map(), limit = Math.min(850, Math.max(355, viewWidth()));
+    nodes.forEach(function (node) {
+      if (node.locked()) { return; }
+      var pos = node.position(), box = node.boundingBox();
+      var key = Math.round(pos.y);
+      if (!ranks.has(key)) { ranks.set(key, []); }
+      ranks.get(key).push({ node: node, x: pos.x, w: box.w, h: box.h });
+    });
+
+    var y = 0, gap = 24;
+    function packRow(row, width) {
+      if (!row.length) { return; }
+      var h = Math.max.apply(null, row.map(function (item) { return item.h; }));
+      var bounds = { x1: -width / 2, x2: width / 2, y1: y, y2: y + h };
+      var clear = false;
+      while (!clear) {
+        var obstruction = locked.find(function (box) {
+          return box.x1 < bounds.x2 + gap && box.x2 > bounds.x1 - gap &&
+            box.y1 < bounds.y2 + gap && box.y2 + gap > bounds.y1;
+        });
+        clear = !obstruction;
+        if (obstruction) {
+          bounds.y1 = obstruction.y2 + gap;
+          bounds.y2 = bounds.y1 + h;
+        }
       }
+      var x = bounds.x1;
+      row.forEach(function (item) {
+        item.node.position({ x: x + item.w / 2, y: bounds.y1 + h / 2 });
+        x += item.w + gap;
+      });
+      y = bounds.y2 + gap;
+    }
+
+    cy.batch(function () {
+      Array.from(ranks.keys()).sort(function (a, b) { return a - b; }).forEach(function (rank) {
+        var row = [], width = 0;
+        ranks.get(rank).sort(function (a, b) { return a.x - b.x; }).forEach(function (item) {
+          if (row.length && (row.length >= 5 || width + gap + item.w > limit)) {
+            packRow(row, width);
+            row = [];
+            width = 0;
+          }
+          width += (row.length ? gap : 0) + item.w;
+          row.push(item);
+        });
+        packRow(row, width);
+        y += 30;
+      });
     });
   }
 
-  function layout(fitAll, focusId) {
-    var opts = { name: 'dagre', rankDir: 'TB', nodeSep: 24, rankSep: 46, edgeSep: 8, animate: true, animationDuration: 250,
-      fit: !!fitAll, padding: 30 };
+  function layout() {
+    var opts = { name: 'dagre', rankDir: 'TB', nodeSep: 24, rankSep: 46, edgeSep: 8, animate: false, fit: false };
     if (state.mode === 'graph') {
-      // Force-directed from the current positions, so a new ring of children settles instead of the whole graph jumping.
-      opts = { name: 'cose', randomize: false, animate: 'end', animationDuration: 300, fit: !!fitAll, padding: 30,
+      opts = { name: 'cose', randomize: false, animate: false, fit: false,
         nodeRepulsion: function () { return 9000; }, idealEdgeLength: function () { return 70; }, edgeElasticity: function () { return 80; },
         gravity: 0.3, numIter: 1200, nodeDimensionsIncludeLabels: true, componentSpacing: 60 };
     }
-    var run = cy.elements().not('.cf-offpath').layout(opts);
+    var shown = visibleGraph().not('edge[kind = "wrap"]');
+    if (!shown.nodes().length) { return; }
+    var run = shown.layout(opts);
     run.one('layoutstop', function () {
-      // Fitting two or three nodes would blow them up to poster size.
-      if (fitAll && cy.zoom() > 1.1) { cy.zoom(1.1); cy.center(cy.elements().not('.cf-offpath')); }
-      if (!focusId) { return; }
-      var node = cy.getElementById(focusId);
-      if (node.empty()) { return; }
-      // Frame the node and its first rows of children at a readable zoom; the rest is a scroll away.
-      var kids = (state.childOrder[focusId] || []).slice(0, WRAP_COLS * 3).map(function (k) { return cy.getElementById(k); });
-      var eles = node.union(node.incomers().nodes().filter(':visible'));
-      kids.forEach(function (k) { if (k.visible()) { eles = eles.union(k); } });
-      if (!kids.length) { eles = eles.union(node.outgoers().filter(':visible')); }
-      var bb = eles.boundingBox();
-      var zoom = Math.min(1.1, Math.max(0.6, Math.min(cy.width() / (bb.w + 80), cy.height() / (bb.h + 80))));
-      cy.animate({ zoom: zoom, center: { eles: eles } }, { duration: 250 });
+      if (state.mode === 'tree') { compactRanks(shown.nodes()); }
+      fitGraph();
     });
     run.run();
   }
 
+  function placeNear(anchor, ids, direction) {
+    if (!ids.length) { return; }
+    var fresh = cy.collection(ids.map(function (id) { return cy.getElementById(id)[0]; }));
+    var occupied = cy.nodes(':visible').not(fresh).map(function (node) { return node.boundingBox(); });
+    var zoom = cy.zoom(), pan = cy.pan(), width = Math.max(180, viewWidth());
+    var stepX = 184, stepY = 104;
+    var cols = Math.max(1, Math.min(3, Math.floor(width / (stepX * zoom))));
+    var center = anchor.nonempty() ? anchor.position() : { x: (width / 2 - pan.x) / zoom, y: (viewHeight() / 2 - pan.y) / zoom };
+    var left = (-pan.x + 12) / zoom, right = (width - pan.x - 12) / zoom, span = stepX * (cols - 1);
+    var start = Math.max(left + stepX / 2, Math.min(center.x - span / 2, right - stepX / 2 - span));
+    // For an off-screen anchor, keep the branch near the anchor so panning still follows the edges.
+    if (center.x < left || center.x > right) { start = center.x - span / 2; }
+    var firstY = center.y + (anchor.nonempty() ? stepY : 0), dy = direction === 'in' ? -1 : 1;
+    if (dy < 0) { firstY = center.y - stepY; }
+    if (!state.phase && anchor.data('kind') === 'phase' && direction === 'out') {
+      // Put phase branches beside the boot sequence, leaving SEC → BDS clear.
+      var spaceLeft = center.x - left - stepX / 2, spaceRight = right - center.x - stepX / 2;
+      var toRight = spaceRight > spaceLeft;
+      cols = Math.max(1, Math.min(3, Math.floor(Math.max(spaceLeft, spaceRight) / stepX)));
+      start = center.x + (toRight ? stepX : -stepX * cols);
+      stepY = 84;
+      firstY = Math.max((56 - pan.y) / zoom, center.y - stepY * Math.min(2, Math.floor((fresh.length - 1) / cols)));
+    }
+    var slot = 0;
+    fresh.forEach(function (node) {
+      var box = node.boundingBox(), x, y, hit;
+      do {
+        x = start + (slot % cols) * stepX;
+        y = firstY + Math.floor(slot / cols) * stepY * dy;
+        slot++;
+        hit = occupied.some(function (other) {
+          return Math.abs(x - (other.x1 + other.x2) / 2) < (box.w + other.w) / 2 + 14 &&
+            Math.abs(y - (other.y1 + other.y2) / 2) < (box.h + other.h) / 2 + 14;
+        });
+      } while (hit);
+      node.position({ x: x, y: y });
+      occupied.push(node.boundingBox());
+    });
+  }
+
   // ---- 返回上一步 ----
   function snapshot() {
-    return { els: cy.elements().jsons(), zoom: cy.zoom(), pan: Object.assign({}, cy.pan()),
-      st: JSON.parse(JSON.stringify({ expandedBy: state.expandedBy, expanded: state.expanded, childOrder: state.childOrder,
-        path: state.path, phase: state.phase, span: state.span, selected: state.selected, pathOnly: state.pathOnly })) };
+    return { els: JSON.parse(JSON.stringify(cy.elements().jsons())), zoom: cy.zoom(), pan: Object.assign({}, cy.pan()),
+      inspect: { tab: detailTab, open: !$('detail').hidden, edge: detailEdge && detailEdge.id,
+        direction: relationPage && relationPage.direction },
+      st: JSON.parse(JSON.stringify({ expandedBy: state.expandedBy, expanded: state.expanded,
+        path: state.path, phase: state.phase, span: state.span, selected: state.selected, preview: state.preview })) };
   }
 
   function remember(snap) {
@@ -195,35 +309,47 @@
   function undo() {
     var snap = history.pop();
     if (!snap) { return; }
+    graphEpoch++;
+    pendingExpand = Object.create(null);
     cy.batch(function () {
       cy.elements().remove();
-      cy.add(snap.els.map(function (e) { return { group: e.group, data: e.data, position: e.position, classes: e.classes }; }));
+      cy.add(snap.els);
     });
     Object.assign(state, snap.st);
     applyFilters();
-    applyPathOnly();
     cy.viewport({ zoom: snap.zoom, pan: snap.pan });
+    if (snap.inspect.edge && cy.getElementById(snap.inspect.edge).nonempty()) {
+      inspectEdge(cy.getElementById(snap.inspect.edge));
+    } else if (state.selected && (state.preview || cy.getElementById(state.selected).nonempty())) {
+      select(state.selected, state.preview, snap.inspect.tab, true);
+      if (snap.inspect.tab === 'relations' && snap.inspect.direction === 'in') { loadRelations('in'); }
+    } else { clearInspector(true); }
+    setInspectorOpen(snap.inspect.open);
     renderCrumbs();
     updateButtons();
   }
 
   function updateButtons() {
     $('btn-back').disabled = !history.length;
-    $('btn-path').setAttribute('aria-pressed', state.pathOnly ? 'true' : 'false');
+    $('btn-unhide').disabled = !cy.nodes('.cf-hidden-node').length;
+    updateSelectionBar();
     Array.prototype.forEach.call(document.querySelectorAll('#phase-pick [data-phase]'), function (b) {
       b.setAttribute('aria-pressed', b.dataset.phase === state.phase ? 'true' : 'false');
+      b.disabled = !state.indexed;
     });
   }
 
   // ---- 開機階段畫面 ----
   function resetGraph() {
+    graphEpoch++;
+    pendingExpand = Object.create(null);
     cy.elements().remove();
-    state.expandedBy = {}; state.expanded = {}; state.path = []; state.childOrder = {}; state.span = {};
-    state.selected = ''; state.pathOnly = false;
+    state.expandedBy = {}; state.expanded = {}; state.path = []; state.span = {};
+    clearInspector();
   }
 
   // phase '' shows the five phases in a row; one phase shows only that phase, from its start to its end.
-  function showView(phase, keepHistory) {
+  function showView(phase, keepHistory, skipExpand) {
     if (!keepHistory) { remember(); }
     state.phase = phase || '';
     pref('cf.phase', state.phase);
@@ -234,14 +360,17 @@
       for (var i = 0; i < PHASES.length - 1; i++) {
         addEdge({ src: 'phase:' + PHASES[i], dst: 'phase:' + PHASES[i + 1], kind: 'next', confidence: 'exact' });
       }
-      layout(true);
+      layout();
+      applyFilters();
       renderCrumbs();
       return Promise.resolve();
     }
     addNode({ id: 'phase:' + state.phase, kind: 'phase', name: state.phase });
     markPhase();
+    layout();
+    applyFilters();
     renderCrumbs();
-    return expand('phase:' + state.phase, 0, true);
+    return skipExpand ? Promise.resolve() : expand('phase:' + state.phase, 0, true);
   }
 
 
@@ -259,13 +388,13 @@
       if (n && n.nonempty()) { n.addClass(m[1]).data('badge', m[2]); n.data('label', label(n.data())); }
     });
     var endId = 'mark:end:' + state.phase;
-    cy.getElementById(endId).remove();
     var name = state.phase + ' 結束' + (info.last ? '\n最後：' + info.last.name + (info.last.seq ? ' #' + info.last.seq : '') : '') +
       (next ? '\n接著進入 ' + next : '');
-    addNode({ id: endId, kind: 'mark', name: name, lastOf: pid });
+    var end = addNode({ id: endId, kind: 'mark', name: name, lastOf: pid });
+    end.data({ name: name, label: name });
     var from = pid;
     if (info.last && cy.getElementById(info.last.id).nonempty()) { from = info.last.id; }
-    else if (cy.getElementById(pid + '::more').nonempty()) { from = pid + '::more'; }
+    end.incomers('edge').filter(function (edge) { return edge.source().id() !== from; }).remove();
     addEdge({ src: from, dst: endId, kind: 'next', confidence: 'exact' });
   }
 
@@ -275,65 +404,82 @@
     if (!info || !info.last) { return; }
     if (cy.getElementById(info.last.id).empty()) {
       remember();
-      addNode(info.last, pid);
-      addEdge({ src: pid, dst: info.last.id, kind: 'contains', confidence: 'exact' });
-      var order = state.childOrder[pid] || [];
-      order.push(info.last.id);
-      state.childOrder[pid] = order;
-      wrapChildren(pid);
+      var group = fvId(pid, info.last.fv || '');
+      var owner = cy.getElementById(group).nonempty() ? group : pid;
+      addNode(info.last, owner);
+      addEdge({ src: owner, dst: info.last.id, kind: 'contains', confidence: 'exact' }, owner);
+      placeNear(cy.getElementById(owner), [info.last.id], 'out');
       markPhase();
-      applyPathOnly();
-      layout(false);
     }
-    focusNode(cy.getElementById(info.last.id).data());
+    if (cy.getElementById(info.last.id).hasClass('cf-hidden-node')) { previewOnCanvas(info.last, false); }
+    applyFilters();
+    select(info.last.id);
+    centerNode(cy.getElementById(info.last.id));
+  }
+
+  function fvId(phaseId, fv) { return 'fv:' + phaseId + ':' + encodeURIComponent(fv); }
+
+  function expansionPage(anchor, offset) {
+    var data = anchor.data(), id = anchor.id();
+    var params = { platform: state.platform, node: id, offset: offset, limit: state.pageSize };
+    if (data.kind === 'fv') {
+      params.node = data.phaseId;
+      params.fv = data.fv;
+    }
+    if (data.kind !== 'phase' || !state.graphQueries) { return api('/api/children', params); }
+    return api('/api/dispatch', { platform: state.platform, node: id }).then(function (r) {
+      r.nodes = r.groups.map(function (group) {
+        return { id: fvId(id, group.fv), name: group.fv || '未分配韌體卷', kind: 'fv', phase: data.name,
+          phaseId: id, fv: group.fv, count: group.count };
+      });
+      r.edges = r.nodes.map(function (node) { return { src: id, dst: node.id, kind: 'contains' }; });
+      return r;
+    });
   }
 
   function expand(id, offset, keepHistory) {
-    var before = keepHistory ? null : snapshot();
-    return api('/api/children', { platform: state.platform, node: id, offset: offset || 0, limit: state.pageSize }).then(function (r) {
-      if (before) { remember(before); }
+    var anchor = cy.getElementById(id);
+    if (anchor.empty() || pendingExpand[id]) { return Promise.resolve(); }
+    var token = {}, epoch = graphEpoch, platform = state.platform;
+    pendingExpand[id] = token;
+    refreshInspectorActions();
+    return expansionPage(anchor, offset || 0).then(function (r) {
+      if (pendingExpand[id] !== token || epoch !== graphEpoch || platform !== state.platform || anchor.removed()) { return; }
+      if (!r.nodes.length && !offset && anchor.data('kind') !== 'phase') {
+        toast('這個節點沒有可展開的關係。');
+        return;
+      }
+      if (!keepHistory) { remember(); }
+      var fresh = [], moreId = id + '::more';
       cy.batch(function () {
-        var moreId = id + '::more';
         cy.getElementById(moreId).remove();
-        var order = (state.childOrder[id] || []).filter(function (k) { return k !== moreId; });
-        r.nodes.forEach(function (n) {
-          var isNew = cy.getElementById(n.id).empty();
-          addNode(n, id);
-          if (isNew && order.indexOf(n.id) < 0) { order.push(n.id); }
+        delete state.expandedBy[moreId];
+        r.nodes.forEach(function (node) {
+          if (cy.getElementById(node.id).empty()) { fresh.push(node.id); }
+          addNode(node, id);
         });
-        r.edges.forEach(addEdge);
+        r.edges.forEach(function (edge) {
+          if (anchor.data('kind') === 'fv') { edge.src = id; }
+          addEdge(edge, id);
+        });
         if (r.more) {
-          // Not `parent`: in Cytoscape that makes the expanded node a compound box around this one.
           addNode({ id: moreId, kind: 'more', name: '載入更多…', pageOf: id, offset: r.offset }, id);
-          addEdge({ src: id, dst: moreId, kind: 'contains', confidence: 'exact' });
-          order.push(moreId);
+          addEdge({ src: id, dst: moreId, kind: 'contains' }, id);
+          fresh.push(moreId);
         }
-        state.childOrder[id] = order;
-        wrapChildren(id);
-        if (state.mode === 'graph') { ring(id, order); }
         state.expanded[id] = true;
-        relabel(cy.getElementById(id).data('expanded', true));
-        if (r.total != null) { state.span[id] = { total: r.total, first: r.first, last: r.last }; }
-        if (id === 'phase:' + state.phase) { markPhase(); }
+        relabel(anchor.data('expanded', true));
+        if (anchor.data('kind') === 'phase') { state.span[id] = { total: r.total, first: r.first, last: r.last }; }
+        if (state.phase) { markPhase(); }
       });
+      placeNear(anchor, fresh, 'out');
       applyFilters();
-      applyPathOnly();
-      layout(false, id);
-      if (!r.nodes.length) { toast('這個節點沒有可展開的連線。'); }
-    }).catch(showError);
-  }
-
-  // 散開: new children start on rings around their parent, then the force layout spreads them.
-  function ring(id, order) {
-    var center = cy.getElementById(id).position();
-    var fresh = order.map(function (k) { return cy.getElementById(k); })
-      .filter(function (n) { return n.nonempty() && !n.data('placed'); });
-    var perRing = 14;
-    fresh.forEach(function (n, i) {
-      var r = 90 + Math.floor(i / perRing) * 60, count = Math.min(perRing, fresh.length - Math.floor(i / perRing) * perRing);
-      var a = 2 * Math.PI * (i % perRing) / count + Math.floor(i / perRing) * 0.3;
-      n.position({ x: center.x + r * Math.cos(a), y: center.y + r * Math.sin(a) });
-      n.data('placed', true);
+      if (detailNode && detailNode.id === id && detailTab === 'summary') { renderSummary(); }
+      if (!r.nodes.length && !offset) { toast('這個階段沒有模組。'); }
+    }).catch(function (err) {
+      if (pendingExpand[id] === token && platform === state.platform) { showError(err); }
+    }).finally(function () {
+      if (pendingExpand[id] === token) { delete pendingExpand[id]; refreshInspectorActions(); }
     });
   }
 
@@ -358,142 +504,66 @@
     });
     if (!cy) { return; }
     cy.style(graphStyle());
-    cy.nodes().data('placed', true);
-    Object.keys(state.childOrder).forEach(wrapChildren);
     renderCrumbs();
-    layout(true);
+    layout();
   }
 
-  function collapse(id, keepHistory) {
-    if (!keepHistory) { remember(); }
-    var removed = true;
-    while (removed) {
-      removed = false;
-      Object.keys(state.expandedBy).forEach(function (child) {
-        var by = state.expandedBy[child].filter(function (p) { return p !== id && cy.getElementById(p).nonempty(); });
-        if (by.length !== state.expandedBy[child].length) {
-          state.expandedBy[child] = by;
-          if (!by.length && !child.startsWith('phase:')) {
-            collapseChildren(child);
-            cy.getElementById(child).remove();
-            delete state.expandedBy[child];
-            removed = true;
-          }
-        }
-      });
-    }
-    state.expanded[id] = false;
-    delete state.childOrder[id];
-    relabel(cy.getElementById(id).data('expanded', false));
-    if (id === 'phase:' + state.phase) { markPhase(); }
-    applyPathOnly();
-    layout(false);
-  }
-
-  function collapseChildren(id) {
-    if (state.expanded[id]) { state.expanded[id] = false; collapse(id, true); }
-  }
-
-  // 全部收合: back to the starting view of the current phase choice.
-  function collapseAll() { return showView(state.phase); }
-
-  // ---- 只看上下游 ----
-  function lineage(start) {
-    var keep = [start], seen = {};
-    seen[start.id()] = true;
-    ['up', 'down'].forEach(function (dir) {
-      var queue = [start], visited = {};
-      visited[start.id()] = true;
-      while (queue.length) {
-        var n = queue.shift();
-        (dir === 'up' ? n.incomers('edge') : n.outgoers('edge')).forEach(function (e) {
-          if (e.data('kind') === 'wrap' || e.hasClass('cf-hidden')) { return; }
-          keep.push(e);
-          var other = dir === 'up' ? e.source() : e.target();
-          if (!visited[other.id()]) { visited[other.id()] = true; queue.push(other); }
-          if (!seen[other.id()]) { seen[other.id()] = true; keep.push(other); }
-        });
-      }
-    });
-    return cy.collection(keep);
-  }
-
-  function applyPathOnly() {
-    cy.elements('.cf-offpath').removeClass('cf-offpath');
-    if (!state.pathOnly) { return; }
-    var start = cy.getElementById(state.selected);
-    if (start.empty()) { state.pathOnly = false; updateButtons(); return; }
-    cy.elements().not(lineage(start)).addClass('cf-offpath');
-  }
-
-  // Upstream is whatever leads here in the index, not only what happens to be on the graph:
-  // pull in callers / registrations / containers level by level (bounded), then show the lineage.
-  var UP_DEPTH = 12, UP_CAP = 120;
-
-  function loadUpstream(id) {
-    var added = 0, seen = {};
-    function level(ids, depth) {
-      ids = ids.filter(function (x) { return !seen[x]; });
-      if (!ids.length || depth >= UP_DEPTH || added >= UP_CAP) { return Promise.resolve(); }
-      ids.forEach(function (x) { seen[x] = true; });
-      return Promise.all(ids.map(function (nid) {
-        return api('/api/node', { platform: state.platform, node: nid }).then(function (r) { return r.node; }).catch(function () { return null; });
-      })).then(function (nodes) {
-        var next = [];
-        cy.batch(function () {
-          nodes.forEach(function (n) {
-            if (!n) { return; }
-            var target = cy.getElementById(n.id), at = target.position();
-            (n.incoming || []).forEach(function (e, i) {
-              if (added >= UP_CAP && cy.getElementById(e.node.id).empty()) { return; }
-              if (cy.getElementById(e.node.id).empty()) {
-                addNode(e.node, n.id).position({ x: at.x + (i - 2) * 90, y: at.y - 110 }).data('placed', true);
-                added++;
-              }
-              addEdge({ src: e.node.id, dst: n.id, kind: e.kind, confidence: e.confidence, at: e.at, code: e.code });
-              next.push(e.node.id);
-            });
-            // Phase -> module comes from the dispatch order, not from an edge, so add it here: the chain
-            // then ends at the boot phase that runs this module.
-            if (n.kind === 'module' && n.phase && PHASES.indexOf(n.phase) >= 0) {
-              var pid = 'phase:' + n.phase;
-              if (cy.getElementById(pid).empty()) {
-                addNode({ id: pid, kind: 'phase', name: n.phase }).position({ x: at.x, y: at.y - 110 }).data('placed', true);
-              }
-              addEdge({ src: pid, dst: n.id, kind: 'contains', confidence: 'exact' });
-            }
-          });
-        });
-        return level(next, depth + 1);
-      });
-    }
-    return level([id], 0).then(function () {
-      if (added >= UP_CAP) { toast('上游很多，只先載入 ' + UP_CAP + ' 個；可以選其中一個再看它的上游。'); }
-    });
-  }
-
-  function showLineage(id) {
-    return loadUpstream(id).then(function () {
-      applyFilters();
-      applyPathOnly();
-      layout(true);
-    }).catch(showError);
-  }
-
-  function togglePathOnly() {
-    if (!state.pathOnly && (!state.selected || cy.getElementById(state.selected).empty())) {
-      toast('先點一個節點，再按「只看上下游」。');
-      return;
-    }
+  function collapse(id) {
+    var anchor = cy.getElementById(id);
+    if (anchor.empty()) { return; }
     remember();
-    state.pathOnly = !state.pathOnly;
+    delete pendingExpand[id];
+    var roots = cy.nodes().filter(function (node) {
+      return node.data('standalone') || !(state.expandedBy[node.id()] || []).length;
+    }).map(function (node) { return node.id(); });
+    var children = Object.create(null);
+    Object.keys(state.expandedBy).forEach(function (child) {
+      state.expandedBy[child] = state.expandedBy[child].filter(function (owner) { return owner !== id; });
+      state.expandedBy[child].forEach(function (owner) {
+        (children[owner] = children[owner] || []).push(child);
+      });
+    });
+    var retained = new Set(roots);
+    for (var i = 0; i < roots.length; i++) {
+      (children[roots[i]] || []).forEach(function (child) {
+        if (!retained.has(child)) { retained.add(child); roots.push(child); }
+      });
+    }
+    cy.batch(function () {
+      cy.nodes().filter(function (node) {
+        if (retained.has(node.id())) { return false; }
+        delete state.expanded[node.id()];
+        delete pendingExpand[node.id()];
+        return true;
+      }).remove();
+      Object.keys(state.expandedBy).forEach(function (child) {
+        var owners = state.expandedBy[child].filter(function (owner) { return retained.has(owner); });
+        if (retained.has(child) && owners.length) { state.expandedBy[child] = owners; }
+        else { delete state.expandedBy[child]; }
+      });
+      cy.edges().forEach(function (edge) {
+        var active = relationSites(edge.data()).map(function (site) {
+          return Object.assign({}, site, { owners: site.owners.filter(function (owner) { return owner !== id && retained.has(owner); }) });
+        }).filter(function (site) { return site.standalone || site.owners.length; });
+        if (active.length) { edge.data('sites', active); }
+        else { edge.remove(); }
+      });
+      state.expanded[id] = false;
+      relabel(anchor.data('expanded', false));
+      if (state.phase) { markPhase(); }
+    });
+    applyFilters();
+    if ((state.selected && !state.preview && !retained.has(state.selected)) ||
+        (detailEdge && cy.getElementById(detailEdge.id).empty())) { clearInspector(); }
+    else { refreshInspectorActions(); }
+    updatePath(state.selected);
     updateButtons();
-    if (state.pathOnly) { showLineage(state.selected); return; }
-    applyPathOnly();
-    layout(true);
   }
+
+  function collapseAll() { return showView(state.phase, false, true); }
 
   function onTap(node) {
+    if (!state.indexed) { return; }
     var d = node.data();
     if (d.kind === 'more') {
       expand(d.pageOf, d.offset);
@@ -504,21 +574,64 @@
     if (state.expanded[d.id]) { collapse(d.id); } else { expand(d.id); }
   }
 
-  function select(id) {
+  function setInspectorOpen(open) {
+    var available = !!(detailNode || detailEdge);
+    $('detail').hidden = !open || !available;
+    $('btn-right').disabled = !available;
+    $('btn-right').setAttribute('aria-expanded', String(!$('detail').hidden));
+  }
+
+  function clearInspector(preserveSelection) {
+    detailRevision++;
+    detailNode = null;
+    detailEdge = null;
+    relationPage = null;
+    pathPanel = null;
+    activeBulk = null;
+    state.selected = '';
+    state.preview = null;
+    if (cy && !preserveSelection) { cy.elements().unselect(); }
+    $('btn-center').disabled = true;
+    setInspectorOpen(false);
+    updatePath('');
+  }
+
+  function select(id, preview, tab, preserveSelection) {
     var node = cy.getElementById(id);
-    if (!cy.boxSelectionEnabled() || !node.selected()) { cy.elements().unselect(); }
-    node.select();
+    if (node.empty() && !preview) { return; }
+    var revision = ++detailRevision;
+    detailNode = node.nonempty() ? node.data() : preview;
+    detailEdge = null;
+    relationPage = null;
+    pathPanel = null;
+    activeBulk = null;
     state.selected = id;
+    state.preview = node.empty() ? preview : null;
+    if (!preserveSelection && (!cy.boxSelectionEnabled() || !node.selected())) { cy.elements().unselect(); }
+    if (node.nonempty() && !preserveSelection) { node.select(); }
     updatePath(id);
-    if (state.pathOnly) { remember(); showLineage(id); }
-    api('/api/node', { platform: state.platform, node: id }).then(function (r) { renderDetail(r.node); }).catch(showError);
+    renderInspectorHeading();
+    setInspectorOpen(true);
+    showInspectorTab(tab || 'summary');
+    updateButtons();
+    if (detailNode.kind === 'fv') { return; }
+    var platform = state.platform;
+    api('/api/node', { platform: platform, node: id }).then(function (r) {
+      if (detailRevision !== revision || platform !== state.platform) { return; }
+      detailNode = r.node;
+      renderInspectorHeading();
+      if (detailTab === 'summary') { renderSummary(); }
+    }).catch(function (err) {
+      if (detailRevision === revision && platform === state.platform) { showError(err); }
+    });
   }
 
   function updatePath(id) {
-    var chain = [id], cur = id, guard = 0;
-    while (state.expandedBy[cur] && state.expandedBy[cur][0] && guard++ < 30) {
-      cur = state.expandedBy[cur][0];
+    var chain = [], cur = id, seen = new Set();
+    while (cur && !seen.has(cur)) {
       chain.unshift(cur);
+      seen.add(cur);
+      cur = (state.expandedBy[cur] || [])[0];
     }
     state.path = chain;
     renderCrumbs();
@@ -526,88 +639,481 @@
 
   function renderCrumbs() {
     var el = $('crumbs');
-    if (!state.path.length) { el.textContent = '單擊節點看細節，雙擊展開／收合（▸ 未展開、▾ 已展開）。'; return; }
+    if (!state.path.length) { el.textContent = '單擊看細節，雙擊展開或收合。'; return; }
     el.innerHTML = state.path.map(function (id) {
-      var n = cy.getElementById(id);
-      return '<button type="button" data-id="' + esc(id) + '">' + esc(n.nonempty() ? n.data('name') : id) + '</button>';
+      var node = cy.getElementById(id);
+      var name = node.nonempty() ? node.data('name') : (state.preview && state.preview.name) || id;
+      return '<button type="button" data-id="' + esc(id) + '">' + esc(name) + '</button>';
     }).join(' › ');
   }
 
-  function renderDetail(n) {
-    var html = '<span class="cf-kind cf-k-' + esc(n.kind) + '">' +
-      esc(KIND_LABEL[n.kind] || n.kind) + '</span>';
-    html += '<h2>' + esc(n.name) + '</h2>';
-    var pos = [n.phase, n.module].filter(Boolean).join(' › ');
-    if (pos) { html += '<div class="cf-pos">' + esc(pos) + '</div>'; }
-    if (n.at) { html += '<div class="cf-at">' + esc(n.at) + '</div>'; }
-    if (n.attrs) {
-      html += '<dl class="cf-attrs">';
-      Object.keys(n.attrs).forEach(function (k) {
-        var v = n.attrs[k];
-        if (v === '' || v == null || (Array.isArray(v) && !v.length)) { return; }
-        html += '<dt>' + esc(k) + '</dt><dd>' + esc(Array.isArray(v) ? v.join(', ') : v) + '</dd>';
-      });
-      if (n.otherCopies != null) { html += '<dt>其他副本</dt><dd>' + esc(n.otherCopies) + ' 份（未建置）</dd>'; }
-      html += '</dl>';
+  function previewOnCanvas(node, center) {
+    var element = cy.getElementById(node.id);
+    if (element.empty() || element.hasClass('cf-hidden-node')) {
+      remember();
+      if (element.empty()) {
+        element = addNode(node);
+        placeNear(cy.collection(), [node.id], 'out');
+      }
+      element.removeClass('cf-hidden-node');
+      applyFilters();
     }
-    html += '<div class="cf-actions">';
-    html += '<button class="tb-btn tb-btn--sm" data-act="callers" type="button">誰會走到這裡</button>';
-    if (n.at) { html += '<button class="tb-btn tb-btn--sm" data-act="code" type="button">看程式碼</button>'; }
-    html += '<button class="tb-btn tb-btn--sm" data-act="copy" type="button">複製 id</button>';
-    html += '</div><div id="code-box"></div>';
-    html += edgeList('往外', n.outgoing, n.outgoingMore) + edgeList('往內', n.incoming, n.incomingMore);
-    var box = $('detail');
-    box.innerHTML = html;
-    box.dataset.id = n.id;
-    if (n.kind === 'function') { showCode(n.id); }
+    if (center) { centerNode(element); }
+    return element;
   }
 
-  function edgeList(title, edges, more) {
-    if (!edges || !edges.length) { return ''; }
-    return '<div class="cf-section"><div class="cf-section__title">' + esc(title) + '（' + edges.length + (more ? '+' : '') +
-      '）</div><ul class="cf-edges">' + edges.map(function (e) {
-        return '<li data-id="' + esc(e.node.id) + '" class="' + (e.confidence === 'guess' ? 'cf-guess' : '') + '" title="' +
-          esc((e.at || '') + (e.code ? '\n' + e.code : '')) + '"><span class="cf-ek">' + esc(EDGE_LABEL[e.kind] || e.kind) +
-          (e.confidence !== 'exact' ? '·' + esc(e.confidence) : '') + '</span>' + esc(e.node.name) +
-          (e.node.module ? ' <span class="tb-muted">(' + esc(e.node.module) + ')</span>' : '') + '</li>';
-      }).join('') + '</ul></div>';
+  function centerNode(element) {
+    if (element.empty() || element.hasClass('cf-hidden-node')) { return; }
+    var zoom = cy.zoom(), pos = element.position();
+    cy.pan({ x: Math.max(80, viewWidth()) / 2 - pos.x * zoom, y: Math.max(80, viewHeight()) / 2 - pos.y * zoom });
+  }
+
+  function detailButton(action, title, extra) {
+    return '<button class="tb-btn tb-btn--sm" data-act="' + action + '" type="button"' + (extra || '') + '>' + title + '</button>';
+  }
+
+  function renderInspectorHeading() {
+    var n = detailNode;
+    if (!n) { return; }
+    var element = cy.getElementById(n.id);
+    $('detail-heading').innerHTML = '<span class="cf-kind cf-k-' + esc(n.kind) + '">' +
+      esc(KIND_LABEL[n.kind] || n.kind) + '</span>' + (element.hasClass('cf-hidden-node') ? ' <span class="tb-muted tb-small">已隱藏</span>' : '') +
+      '<h2>' + esc(n.name) + '</h2>';
+    $('detail-tabs').hidden = false;
+    $('detail-tabs').querySelector('[data-tab="relations"]').disabled = n.kind === 'fv';
+    $('detail-tabs').querySelector('[data-tab="code"]').disabled = !n.at;
+    $('detail-tabs').querySelector('[data-tab="paths"]').hidden = !state.bootPaths || n.kind === 'fv';
+    refreshInspectorActions();
+  }
+
+  function refreshInspectorActions() {
+    if (!detailNode) { return; }
+    var id = detailNode.id, element = cy.getElementById(id);
+    var tools = $('detail-actions'), focused = tools.contains(document.activeElement) && document.activeElement.dataset.act;
+    var actions = '';
+    if (element.empty() || element.hasClass('cf-hidden-node')) {
+      actions = detailButton('add', '加入畫布');
+    } else {
+      var busy = !!pendingExpand[id];
+      actions = detailButton('expand', busy ? '載入中…' : state.expanded[id] ? '收合分支' : '展開分支', busy ? ' disabled' : '') +
+        detailButton('pin', element.locked() ? '解除固定' : '固定位置') + detailButton('hide', '隱藏');
+    }
+    if (detailNode.kind !== 'fv') {
+      actions += detailButton('neighborhood', activeBulk ? '載入相鄰節點…' : '展開一層上下游', activeBulk ? ' disabled' : '');
+    }
+    $('btn-center').disabled = element.empty() || element.hasClass('cf-hidden-node');
+    tools.innerHTML = actions;
+    if (focused) {
+      var same = tools.querySelector('[data-act="' + focused + '"]');
+      if (same && !same.disabled) { same.focus(); }
+    }
+  }
+
+  function renderSummary() {
+    var n = detailNode;
+    if (!n) { return; }
+    var trail = [n.phase, n.module].filter(Boolean).join(' › ');
+    var html = (trail ? '<div class="cf-pos">' + esc(trail) + '</div>' : '') +
+      (n.at ? '<div class="cf-at">' + esc(n.at) + '</div>' : '');
+    if (n.kind === 'fv') { html += '<p>' + esc(n.count) + ' 個模組，展開後依開機順序排列。</p>'; }
+    if (n.kind === 'phase' && state.span[n.id]) { html += '<p>' + esc(state.span[n.id].total) + ' 個模組</p>'; }
+    if (n.attrs || n.otherCopies != null) {
+      var attrs = n.attrs || {};
+      html += '<details><summary>索引屬性</summary><dl class="cf-attrs">';
+      Object.keys(attrs).forEach(function (key) {
+        var value = attrs[key];
+        if (value === '' || value == null || (Array.isArray(value) && !value.length)) { return; }
+        if (typeof value === 'object' && !Array.isArray(value)) { value = JSON.stringify(value); }
+        html += '<dt>' + esc(key) + '</dt><dd>' + esc(Array.isArray(value) ? value.join(', ') : value) + '</dd>';
+      });
+      if (n.otherCopies != null) { html += '<dt>未建置的其他副本</dt><dd>' + esc(n.otherCopies) + '</dd>'; }
+      html += '</dl></details>';
+    }
+    if (n.kind !== 'fv') {
+      html += '<div class="cf-section cf-relation-tools">' + detailButton('up', '查上游') +
+        detailButton('down', '查下游') + (state.bootPaths ? detailButton('paths', '追到開機階段') : '') +
+        detailButton('copy', '複製 ID') + '</div>';
+    }
+    $('detail-content').innerHTML = html;
+  }
+
+  function showInspectorTab(tab) {
+    if (!detailNode) { return; }
+    detailTab = tab;
+    $('detail-tabs').querySelectorAll('[data-tab]').forEach(function (button) {
+      button.setAttribute('aria-pressed', String(button.dataset.tab === tab));
+    });
+    if (tab === 'summary') { renderSummary(); }
+    if (tab === 'relations') {
+      if (relationPage) { renderRelations(); }
+      else { loadRelations('out'); }
+    }
+    if (tab === 'code') { showCode(detailNode.id); }
+    if (tab === 'paths') {
+      if (pathPanel) { renderBootPaths(); }
+      else { loadBootPaths('', false); }
+    }
   }
 
   function showCode(id) {
-    api('/api/code', { platform: state.platform, node: id }).then(function (r) {
-      var box = $('code-box');
-      if (box) { box.innerHTML = '<div class="cf-at">' + esc(r.file) + '</div><pre class="cf-code">' + esc(r.lines.join('\n')) + '</pre>'; }
-    }).catch(function () { /* 不是每個節點都有原始碼 */ });
+    var revision = detailRevision, platform = state.platform;
+    $('detail-content').innerHTML = '<p class="tb-muted">載入原始碼…</p>';
+    api('/api/code', { platform: platform, node: id }).then(function (r) {
+      if (revision !== detailRevision || detailTab !== 'code' || platform !== state.platform) { return; }
+      $('detail-content').innerHTML = '<div class="cf-at">' + esc(r.file) + '</div><pre class="cf-code">' +
+        esc(r.lines.join('\n')) + '</pre>';
+    }).catch(function (err) {
+      if (revision === detailRevision && detailTab === 'code' && platform === state.platform) {
+        $('detail-content').innerHTML = '<p class="tb-muted">' + esc(err.message) + '</p>';
+      }
+    });
   }
 
-  function addCallers(id) {
-    api('/api/node', { platform: state.platform, node: id }).then(function (r) {
-      var incoming = (r.node.incoming || []).filter(function (e) { return e.kind !== 'contains'; });
-      if (!incoming.length) { toast('索引裡沒有找到誰會走到這裡。'); return; }
-      remember();
+  function readRelations(platform, id, direction, offset, limit) {
+    if (state.graphQueries) {
+      return api('/api/relations', { platform: platform, node: id, direction: direction, offset: offset, limit: limit });
+    }
+    return api('/api/node', { platform: platform, node: id }).then(function (r) {
+      var key = direction === 'in' ? 'incoming' : 'outgoing';
+      return { relations: r.node[key], more: false, limited: r.node[key + 'More'] };
+    });
+  }
+
+  function loadRelations(direction, append) {
+    if (!detailNode) { return; }
+    if (!append) {
+      relationPage = { direction: direction, rows: [], offset: 0, more: false, checked: new Set(), busy: false, error: '' };
+    }
+    var page = relationPage, platform = state.platform, id = detailNode.id;
+    if (!page || page.busy) { return; }
+    page.busy = true;
+    page.error = '';
+    renderRelations();
+    readRelations(platform, id, direction, page.offset, 30).then(function (r) {
+      if (relationPage !== page || platform !== state.platform) { return; }
+      page.rows = page.rows.concat(r.relations);
+      page.more = r.more;
+      page.offset = r.offset;
+      page.limited = r.limited;
+    }).catch(function (err) {
+      if (relationPage === page) { page.error = err.message; }
+    }).finally(function () {
+      page.busy = false;
+      if (relationPage === page && detailTab === 'relations' && platform === state.platform) { renderRelations(); }
+    });
+  }
+
+  function evidenceDetails(site, code) {
+    return (site ? '<div class="cf-at">' + esc(site) + '</div>' : '') +
+      (code ? '<pre class="cf-code">' + esc(code) + '</pre>' : '');
+  }
+
+  function confidenceText(confidence) {
+    return { exact: '確定', rule: '規則推得', guess: '推測' }[confidence] || confidence || '';
+  }
+
+  function relationKey(edge) { return JSON.stringify([edge.kind, edge.node.id]); }
+
+  function sitesMarkup(sites) {
+    var samples = sites.filter(function (site) { return site.at || site.code; });
+    if (!samples.length) { return ''; }
+    return '<ol class="cf-sites">' + samples.map(function (site) {
+      var confidence = '<span class="tb-small tb-muted">' + esc(confidenceText(site.confidence)) + '</span>';
+      return '<li>' + confidence + evidenceDetails(site.at, site.code) + '</li>';
+    }).join('') + '</ol>';
+  }
+
+  function renderRelations() {
+    var page = relationPage;
+    if (!page) { return; }
+    var html = '<div class="cf-relation-tools">' +
+      detailButton('up', '查上游', ' aria-pressed="' + (page.direction === 'in') + '"') +
+      detailButton('down', '查下游', ' aria-pressed="' + (page.direction === 'out') + '"') + '</div>';
+    var groups = new Map();
+    page.rows.forEach(function (edge, i) {
+      if (!groups.has(edge.kind)) { groups.set(edge.kind, new Map()); }
+      var byNode = groups.get(edge.kind);
+      if (!byNode.has(edge.node.id)) { byNode.set(edge.node.id, { edge: edge, index: i, sites: [] }); }
+      byNode.get(edge.node.id).sites.push(edge);
+    });
+    if (page.rows.length) {
+      html += '<div class="cf-relation-tools">' + detailButton('select-relations', '全選已載入') +
+        '<button id="add-relations" class="tb-btn tb-btn--sm" data-act="add-relations" type="button"' +
+        (page.checked.size ? '' : ' disabled') + '>加入勾選</button>' +
+        detailButton('add-direction', activeBulk ? '載入中…' : '加入此方向全部', activeBulk ? ' disabled' : '') + '</div>';
+    }
+    groups.forEach(function (byNode, kind) {
+      html += '<section class="cf-section"><div class="cf-group-heading"><span class="cf-section__title">' +
+        esc(EDGE_LABEL[kind] || kind) + '（' + byNode.size + '）</span>' +
+        detailButton('select-relation-group', '全選本組', ' data-kind="' + esc(kind) + '"') + '</div><ul class="cf-edges">';
+      byNode.forEach(function (item) {
+        var edge = item.edge, name = esc(edge.node.name), count = item.sites.length;
+        var confidence = Array.from(new Set(item.sites.map(function (site) { return confidenceText(site.confidence); })));
+        var meta = [edge.node.phase, edge.node.module, confidence.join('／')].filter(Boolean);
+        var evidence = sitesMarkup(item.sites), checked = page.checked.has(relationKey(edge)) ? ' checked' : '';
+        html += '<li><input type="checkbox" data-check="' + item.index + '" aria-label="加入 ' + name + '"' + checked +
+          '><div><button class="cf-relation-name" type="button" data-relation="' + item.index + '">' + name +
+          (count > 1 ? ' <span class="cf-count">×' + count + '</span>' : '') +
+          '</button><span class="cf-relation-meta tb-small tb-muted">' + esc(meta.join(' · ')) + '</span>' +
+          (evidence ? '<details class="cf-relation-evidence"><summary>程式碼證據' +
+            (count > 1 ? '（' + count + ' 個位置）' : '') + '</summary>' + evidence + '</details>' : '') + '</div></li>';
+      });
+      html += '</ul></section>';
+    });
+    if (page.busy) { html += '<p class="tb-muted" role="status">載入關係…</p>'; }
+    else if (page.error) { html += '<p class="cf-error" role="alert">' + esc(page.error) + '</p>' + detailButton('more-relations', '重試'); }
+    else if (!page.rows.length) { html += '<p class="tb-muted">沒有找到這個方向的直接關係。</p>'; }
+    if (page.more && !page.busy && !page.error) { html += detailButton('more-relations', '載入更多關係'); }
+    if (page.limited) { html += '<p class="tb-muted">目前服務只回傳前 30 筆。重新啟動 Code Flow 後可繼續分頁。</p>'; }
+    $('detail-content').innerHTML = html;
+    syncRelationChecks();
+  }
+
+  function relationKeys(kind) {
+    return new Set(relationPage.rows.filter(function (edge) { return !kind || edge.kind === kind; }).map(relationKey));
+  }
+
+  function syncRelationChecks() {
+    var page = relationPage, el = $('detail-content');
+    if (!page.rows.length) { return; }
+    el.querySelectorAll('input[data-check]').forEach(function (box) {
+      box.checked = page.checked.has(relationKey(page.rows[+box.dataset.check]));
+    });
+    el.querySelectorAll('[data-act="select-relations"], [data-act="select-relation-group"]').forEach(function (button) {
+      var keys = relationKeys(button.dataset.kind);
+      var all = Array.from(keys).every(function (key) { return page.checked.has(key); });
+      button.textContent = button.dataset.kind ? (all ? '取消本組' : '全選本組') : (all ? '取消全選' : '全選已載入');
+      button.setAttribute('aria-pressed', String(all));
+    });
+    $('add-relations').disabled = !page.checked.size;
+  }
+
+  function selectRelations(kind) {
+    var page = relationPage, keys = relationKeys(kind);
+    var all = Array.from(keys).every(function (key) { return page.checked.has(key); });
+    keys.forEach(function (key) { if (all) { page.checked.delete(key); } else { page.checked.add(key); } });
+    syncRelationChecks();
+  }
+
+  function addRelations(node, sides) {
+    remember();
+    var isNew = cy.getElementById(node.id).empty();
+    var anchor = addNode(node);
+    if (isNew) { placeNear(cy.collection(), [node.id], 'out'); }
+    anchor.removeClass('cf-hidden-node').select();
+    state.preview = null;
+    sides.forEach(function (side) {
+      var fresh = [], inbound = side.direction === 'in';
       cy.batch(function () {
-        incoming.forEach(function (e) {
-          addNode(e.node, id);
-          addEdge({ src: e.node.id, dst: id, kind: e.kind, confidence: e.confidence, at: e.at, code: e.code });
+        side.rows.forEach(function (edge) {
+          var other = edge.node.id;
+          if (cy.getElementById(other).empty()) { fresh.push(other); }
+          addNode(edge.node).removeClass('cf-hidden-node');
+          addEdge({ src: inbound ? other : node.id, dst: inbound ? node.id : other, kind: edge.kind,
+            confidence: edge.confidence, at: edge.at, code: edge.code });
         });
       });
-      applyFilters();
-      applyPathOnly();
-      layout(false);
-    }).catch(showError);
+      placeNear(anchor, fresh, side.direction);
+    });
+    applyFilters();
+    refreshInspectorActions();
+    updateButtons();
   }
 
-  function focusNode(n) {
-    if (cy.getElementById(n.id).empty()) { remember(); addNode(n); layout(false); }
-    var ele = cy.getElementById(n.id);
-    cy.animate({ center: { eles: ele }, zoom: Math.max(cy.zoom(), 1) }, { duration: 250 });
-    select(n.id);
+  function addCheckedRelations() {
+    var page = relationPage;
+    if (!page || !detailNode || !page.checked.size) { return; }
+    var rows = page.rows.filter(function (edge) { return page.checked.has(relationKey(edge)); });
+    addRelations(detailNode, [{ direction: page.direction, rows: rows }]);
+    page.checked.clear();
+    syncRelationChecks();
+  }
+
+  function collectRelations(platform, id, direction, isCurrent) {
+    var rows = [];
+    function read(offset) {
+      if (!isCurrent()) { return Promise.resolve(null); }
+      return readRelations(platform, id, direction, offset, 100).then(function (r) {
+        r.relations.forEach(function (edge) { rows.push(edge); });
+        return r.more ? read(r.offset) : { direction: direction, rows: rows, limited: r.limited };
+      });
+    }
+    return read(0);
+  }
+
+  function addAllRelations(directions) {
+    if (activeBulk || !detailNode || detailNode.kind === 'fv') { return; }
+    var node = detailNode, platform = state.platform, epoch = graphEpoch, revision = detailRevision, token = {};
+    activeBulk = token;
+    function isCurrent() {
+      return activeBulk === token && epoch === graphEpoch && revision === detailRevision && platform === state.platform;
+    }
+    refreshInspectorActions();
+    if (detailTab === 'relations') { renderRelations(); }
+    Promise.all(directions.map(function (direction) {
+      return collectRelations(platform, node.id, direction, isCurrent);
+    })).then(function (sides) {
+      if (!isCurrent()) { return; }
+      if (!sides.some(function (side) { return side.rows.length; })) { toast('沒有可加入的直接關係。'); return; }
+      addRelations(node, sides);
+      var limited = sides.some(function (side) { return side.limited; });
+      toast(limited ? '已加入目前服務可提供的直接關係。' : '已加入所有直接關係。');
+    }).catch(function (err) {
+      if (isCurrent()) { showError(err); }
+    }).finally(function () {
+      if (activeBulk !== token) { return; }
+      activeBulk = null;
+      if (epoch === graphEpoch && revision === detailRevision && platform === state.platform) {
+        refreshInspectorActions();
+        if (detailTab === 'relations') { renderRelations(); }
+      }
+    });
+  }
+
+  function loadBootPaths(phase, guess) {
+    if (!detailNode || !state.bootPaths) { return; }
+    var query = { phase: phase, guess: guess, busy: true, result: null, error: '' };
+    var platform = state.platform;
+    pathPanel = query;
+    renderBootPaths();
+    api('/api/boot-paths', { platform: platform, node: detailNode.id, phase: phase, guess: guess ? 1 : 0 }).then(function (data) {
+      query.result = data;
+    }).catch(function (err) { query.error = err.message; }).finally(function () {
+      query.busy = false;
+      if (pathPanel === query && platform === state.platform && detailTab === 'paths') { renderBootPaths(); }
+    });
+  }
+
+  function routeMarkup(route, index, membership) {
+    var options = ' data-route="' + index + '" data-membership="' + membership + '"';
+    var dispatchSources = { bootlog: '開機記錄', fdf: 'FDF', name: '依名稱排序' };
+    var html = '<details class="cf-route"' + (index === 0 && !membership ? ' open' : '') + '><summary>' +
+      esc(route.phase) + ' · ' + route.edges.length + ' 段</summary>';
+    if (route.source) { html += '<small class="tb-muted">派送來源 ' + esc(dispatchSources[route.source] || route.source) + '</small>'; }
+    html += '<ol>' + route.nodes.map(function (node, i) {
+      var edge = route.edges[i - 1];
+      var kind = edge && (EDGE_LABEL[edge.kind] || edge.kind);
+      return '<li><span class="cf-kind cf-k-' + esc(node.kind) + '">' + esc(KIND_LABEL[node.kind] || node.kind) +
+        '</span> ' + esc(node.name) + (kind ? '<small>' + esc(kind) + ' · ' + esc(confidenceText(edge.confidence)) + '</small>' : '') + '</li>';
+    }).join('') + '</ol>';
+    if (route.edges.length) { html += detailButton('add-path', '加入畫布', options); }
+    return html + '</details>';
+  }
+
+  function renderBootPaths() {
+    var query = pathPanel;
+    var phases = [''].concat(PHASES);
+    var html = '<div class="cf-relation-tools cf-path-controls"><label>階段<select id="path-phase" class="tb-select tb-select--sm">' +
+      phases.map(function (phase) {
+        return '<option value="' + phase + '"' + (phase === query.phase ? ' selected' : '') + '>' + (phase || '全部階段') + '</option>';
+      }).join('') + '</select></label><label><input id="path-guess" type="checkbox"' + (query.guess ? ' checked' : '') +
+      '>包含推測</label>' + detailButton('search-paths', '查詢') + '</div>';
+    if (query.busy) { html += '<p class="tb-muted" role="status">追查開機階段中…</p>'; }
+    else if (query.error) { html += '<p class="cf-error" role="alert">' + esc(query.error) + '</p>'; }
+    else {
+      var result = query.result;
+      if (result.paths.length) {
+        html += '<h3 class="cf-section__title">索引路徑</h3>' + result.paths.map(function (route, i) {
+          return routeMarkup(route, i, false);
+        }).join('');
+      } else { html += '<p class="tb-muted">沒有找到從指定階段到此節點的索引路徑。</p>'; }
+      if (result.truncated) { html += '<p class="tb-muted">已達搜尋上限，可能還有其他路徑。</p>'; }
+      if (result.membership.length) {
+        html += '<h3 class="cf-section__title">模組歸屬</h3><p class="tb-small tb-muted">這裡顯示該節點所屬模組的派送階段。</p>' +
+          result.membership.map(function (route, i) { return routeMarkup(route, i, true); }).join('');
+      }
+    }
+    $('detail-content').innerHTML = html;
+  }
+
+  function addBootRoute(index, membership) {
+    var result = pathPanel && pathPanel.result;
+    var route = result && (membership ? result.membership : result.paths)[index];
+    if (!route || !route.edges.length) { return; }
+    remember();
+    var neighbor = cy.collection();
+    route.nodes.slice().reverse().forEach(function (node) {
+      var fresh = cy.getElementById(node.id).empty(), element = addNode(node).removeClass('cf-hidden-node');
+      if (fresh) { placeNear(neighbor, [node.id], neighbor.nonempty() ? 'in' : 'out'); }
+      neighbor = element;
+    });
+    route.edges.forEach(function (edge) { addEdge(edge); });
+    cy.getElementById(state.selected).select();
+    state.preview = null;
+    applyFilters();
+    refreshInspectorActions();
+    updateButtons();
+  }
+
+  function inspectEdge(edge) {
+    if (edge.empty() || edge.data('kind') === 'wrap') { return; }
+    clearInspector();
+    edge.select();
+    detailEdge = edge.data();
+    var path = edge.source().data('name') + ' → ' + edge.target().data('name');
+    $('detail-heading').innerHTML = '<span class="cf-kind">連線</span><h2>' + esc(EDGE_LABEL[detailEdge.kind] || detailEdge.kind) + '</h2>';
+    $('detail-actions').innerHTML = '';
+    $('detail-tabs').hidden = true;
+    var sites = relationSites(detailEdge), evidence = sitesMarkup(sites);
+    $('detail-content').innerHTML = '<p>' + esc(path) + '</p>' +
+      (evidence ? '<h3 class="cf-section__title">程式碼證據</h3>' + evidence :
+        '<p class="tb-muted">信心 ' + esc(confidenceText(detailEdge.confidence)) + '。沒有附原始碼片段。</p>');
+    setInspectorOpen(true);
+  }
+
+  function selectedNodes() {
+    return cy.nodes(':selected:visible').not('node[kind = "more"], node[kind = "mark"]');
+  }
+
+  function updateSelectionBar() {
+    var nodes = selectedNodes();
+    $('selection-bar').hidden = nodes.length < 2;
+    $('selection-count').textContent = '已選 ' + nodes.length + ' 個';
+    $('btn-pin-selection').disabled = !nodes.some(function (node) { return !node.locked(); });
+    $('btn-unpin-selection').disabled = !nodes.some(function (node) { return node.locked(); });
+  }
+
+  function setPinned(nodes, pinned) {
+    if (!nodes.length) { return; }
+    remember();
+    nodes.data('pinned', pinned);
+    if (pinned) { nodes.lock(); } else { nodes.unlock(); }
+    refreshInspectorActions();
+    updateSelectionBar();
+  }
+
+  function hideNodes(nodes) {
+    if (!nodes.length) { return; }
+    remember();
+    if (nodes.some(function (node) { return node.id() === state.selected; })) { clearInspector(); }
+    nodes.addClass('cf-hidden-node').unselect();
+    applyFilters();
+    updateButtons();
+  }
+
+  function unhideNodes() {
+    var nodes = cy.nodes('.cf-hidden-node');
+    if (!nodes.length) { return; }
+    remember();
+    nodes.removeClass('cf-hidden-node');
+    applyFilters();
+    if (detailNode) { renderInspectorHeading(); }
+    updateButtons();
   }
 
   function applyFilters() {
-    cy.edges().forEach(function (e) {
-      var hide = state.hiddenKinds[e.data('kind')] || state.hiddenConf[e.data('confidence')];
-      e.toggleClass('cf-hidden', !!hide);
+    cy.batch(function () {
+      cy.edges().forEach(function (e) {
+        var kind = e.data('kind'), sites = relationSites(e.data());
+        var shown = sites.filter(function (site) { return !state.hiddenConf[site.confidence]; });
+        var confidence = ['exact', 'rule', 'guess'].find(function (key) {
+          return shown.some(function (site) { return site.confidence === key; });
+        }) || sites[0].confidence;
+        var label = kind === 'next' || kind === 'contains' ? '' : (EDGE_LABEL[kind] || kind);
+        e.data({ confidence: confidence, label: label && shown.length > 1 ? label + ' ×' + shown.length : label });
+        e.toggleClass('cf-hidden', !!state.hiddenKinds[kind] || !shown.length ||
+          e.source().hasClass('cf-hidden-node') || e.target().hasClass('cf-hidden-node'));
+      });
     });
   }
 
@@ -623,7 +1129,7 @@
   }
 
   function buildLegend() {
-    var html = ['module', 'library', 'function', 'protocol', 'ppi', 'event', 'smi', 'pcd'].map(function (k) {
+    var html = ['fv', 'module', 'library', 'function', 'protocol', 'ppi', 'event', 'smi', 'pcd', 'table'].map(function (k) {
       return '<span><span class="cf-swatch cf-k-' + k + '"></span>' + esc(KIND_LABEL[k]) + '</span>';
     }).join('');
     html += '<span><span class="cf-line"></span>確定</span><span><span class="cf-line cf-line--rule"></span>規則推得</span>' +
@@ -631,24 +1137,32 @@
     $('legend').innerHTML = html;
   }
 
-  var searchTimer = null;
+  var searchTimer = null, searchRevision = 0;
   function search() {
-    var q = $('q').value.trim();
+    var q = $('q').value.trim(), platform = state.platform, revision = ++searchRevision;
     clearTimeout(searchTimer);
-    if (q.length < 2 || !state.platform) { $('results').innerHTML = ''; return; }
+    $('results').innerHTML = '';
+    if (q.length < 2 || !platform || !state.indexed) { return; }
     searchTimer = setTimeout(function () {
-      api('/api/search', { platform: state.platform, q: q }).then(function (r) {
+      $('results').innerHTML = '<li class="tb-muted">搜尋中…</li>';
+      api('/api/search', { platform: platform, q: q }).then(function (r) {
+        if (revision !== searchRevision || platform !== state.platform) { return; }
         $('results').innerHTML = r.results.map(function (n, i) {
-          return '<li tabindex="0" data-i="' + i + '"><span class="cf-kind cf-k-' + esc(n.kind) + '">' +
+          return '<li><button type="button" data-i="' + i + '"><span class="cf-kind cf-k-' + esc(n.kind) + '">' +
             esc(KIND_LABEL[n.kind] || n.kind) + '</span> ' + esc(n.name) + '<span class="cf-sub">' +
-            esc(n.string || [n.phase, n.module].filter(Boolean).join(' › ') || n.at || '') + '</span></li>';
+            esc(n.string || [n.phase, n.module].filter(Boolean).join(' › ') || n.at || '') + '</span></button></li>';
         }).join('') || '<li class="tb-muted">找不到</li>';
-        $('results').onclick = $('results').onkeydown = function (ev) {
-          if (ev.type === 'keydown' && ev.key !== 'Enter') { return; }
-          var li = ev.target.closest('li[data-i]');
-          if (li) { focusNode(r.results[+li.dataset.i]); }
+        $('results').onclick = function (ev) {
+          var button = ev.target.closest('button[data-i]');
+          if (!button) { return; }
+          var hit = r.results[+button.dataset.i];
+          select(hit.id, hit);
         };
-      }).catch(showError);
+      }).catch(function (err) {
+        if (revision === searchRevision && platform === state.platform) {
+          $('results').innerHTML = '<li class="cf-error">' + esc(err.message) + '</li>';
+        }
+      });
     }, 250);
   }
 
@@ -660,8 +1174,8 @@
 
   function exportJson() {
     var payload = { tool: 'code-flow', platform: state.platform, expanded: state.expanded, expandedBy: state.expandedBy,
-      childOrder: state.childOrder, phase: state.phase, span: state.span,
-      elements: cy.elements().map(function (e) { return { group: e.group(), data: e.data(), position: e.position() }; }) };
+      phase: state.phase, span: state.span, zoom: cy.zoom(), pan: cy.pan(),
+      elements: cy.elements().jsons() };
     var blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     download('code-flow-' + state.platform + '.json', URL.createObjectURL(blob));
   }
@@ -672,12 +1186,24 @@
       if (j.tool !== 'code-flow' || !Array.isArray(j.elements)) { throw new Error('不是 Code Flow 匯出的 JSON。'); }
       remember();
       resetGraph();
-      cy.add(j.elements.map(function (e) { return { group: e.group, data: e.data, position: e.position }; }));
-      state.expanded = j.expanded || {}; state.expandedBy = j.expandedBy || {}; state.childOrder = j.childOrder || {};
+      cy.batch(function () {
+        cy.add(j.elements.filter(function (e) { return e.group === 'nodes'; }).map(function (e) {
+          return { group: e.group, data: e.data, position: e.position, classes: e.classes, locked: e.locked };
+        }));
+        j.elements.forEach(function (e) {
+          if (e.group === 'edges' && e.data.kind !== 'wrap') {
+            mergeEdge(e.data.source, e.data.target, e.data.kind, relationSites(e.data));
+          }
+        });
+      });
+      state.expanded = j.expanded || {}; state.expandedBy = j.expandedBy || {};
       state.span = j.span || {}; state.phase = j.phase || '';
       applyFilters();
       updateButtons();
-      cy.fit(undefined, 30);
+      renderCrumbs();
+      if (Number.isFinite(j.zoom) && j.pan && Number.isFinite(j.pan.x) && Number.isFinite(j.pan.y)) {
+        cy.viewport({ zoom: j.zoom, pan: j.pan });
+      } else { fitGraph(); }
     }).catch(showError);
   }
 
@@ -692,8 +1218,11 @@
   }
   function showError(err) { toast(err.message || String(err), 'danger'); }
 
+  var platformLoad = 0;
   function loadPlatforms(select) {
+    var revision = ++platformLoad;
     return api('/api/platforms').then(function (r) {
+      if (revision !== platformLoad) { return; }
       var sel = $('platform');
       sel.innerHTML = r.platforms.map(function (p) {
         return '<option value="' + esc(p.name) + '">' + esc(p.name) + (p.indexed ? '' : '（未索引）') + '</option>';
@@ -703,18 +1232,22 @@
       state.platform = sel.value;
       showJob(r.job);
       var current = r.platforms.filter(function (p) { return p.name === state.platform; })[0];
+      state.indexed = !!(current && current.indexed);
+      state.graphQueries = r.graphQueries === true;
+      state.bootPaths = r.bootPaths === true;
       var empty = $('empty');
       if (!r.platforms.length) {
-        empty.innerHTML = '還沒有平台。按右上角「新增平台」，填 repo 與 Build 輸出資料夾。';
+        empty.textContent = '還沒有平台。請在「平台管理」新增平台。';
         empty.classList.remove('tb-hidden');
       } else if (current && !current.indexed) {
-        empty.innerHTML = '這個平台還沒有索引，按「重建索引」。';
+        empty.textContent = '這個平台還沒有索引。請在「平台管理」重建索引。';
         empty.classList.remove('tb-hidden');
       } else {
         empty.classList.add('tb-hidden');
       }
       history = [];
-      showView(current && current.indexed ? state.phase : '', true);
+      search();
+      return showView(state.indexed ? state.phase : '', true);
     });
   }
 
@@ -747,20 +1280,19 @@
 
   function togglePanel(cls, btn) {
     var on = document.body.classList.toggle(cls);
-    $(btn).setAttribute('aria-pressed', on ? 'true' : 'false');
+    $(btn).setAttribute('aria-expanded', String(!on));
     pref('cf.' + cls, on ? '1' : '0');
   }
 
   function setMax(on) {
     document.body.classList.toggle('cf-max', on);
+    if (on) { setInspectorOpen(false); }
     $('btn-max').setAttribute('aria-pressed', on ? 'true' : 'false');
     $('btn-max').querySelector('span').textContent = on ? '離開全視窗' : '全視窗';
   }
 
   function restorePrefs() {
-    [['cf-no-left', 'btn-left'], ['cf-no-right', 'btn-right']].forEach(function (p) {
-      if (pref('cf.' + p[0]) === '1') { togglePanel(p[0], p[1]); }
-    });
+    if (pref('cf.cf-no-left') === '1') { togglePanel('cf-no-left', 'btn-left'); }
     var size = pref('cf.pageSize');
     if (size != null && $('page-size').querySelector('option[value="' + size + '"]')) { $('page-size').value = size; }
     state.pageSize = +$('page-size').value;
@@ -771,17 +1303,24 @@
   }
 
   function init() {
-    cy = cytoscape({ container: $('graph'), style: graphStyle(), minZoom: 0.1, maxZoom: 3,
+    cy = cytoscape({ container: $('graph'), style: graphStyle(), minZoom: 0.1, maxZoom: 3, wheelSensitivity: 0.15,
       boxSelectionEnabled: false });
     // One click shows details, a double-click expands or collapses. Markers ("load more", "end") act on one click.
     cy.on('tap', 'node', function (ev) {
       var kind = ev.target.data('kind');
       if (kind === 'more' || kind === 'mark') { onTap(ev.target); }
-      else if (ev.target.id() !== state.selected) { select(ev.target.id()); }
+      else if (state.indexed && (ev.target.id() !== state.selected || $('detail').hidden)) { select(ev.target.id()); }
     });
     cy.on('dbltap', 'node', function (ev) {
       var kind = ev.target.data('kind');
       if (kind !== 'more' && kind !== 'mark') { onTap(ev.target); }
+    });
+    cy.on('tap', 'edge', function (ev) { inspectEdge(ev.target); });
+    cy.on('tap', function (ev) { if (ev.target === cy) { clearInspector(); } });
+    var selectionFrame;
+    cy.on('select unselect boxend', function () {
+      if (selectionFrame) { return; }
+      selectionFrame = requestAnimationFrame(function () { selectionFrame = null; updateSelectionBar(); });
     });
     buildFilters();
     buildLegend();
@@ -789,8 +1328,11 @@
 
     $('platform').addEventListener('change', function () {
       state.platform = this.value;
+      state.indexed = false;
+      clearInspector();
+      search();
       try { localStorage.setItem('cf.platform', state.platform); } catch (e) { /* ignore */ }
-      loadPlatforms(state.platform);
+      loadPlatforms(state.platform).catch(showError);
     });
     // Re-indexing takes minutes on a real platform, so ask first (the button sits next to the platform picker).
     $('btn-index').addEventListener('click', function () {
@@ -804,7 +1346,7 @@
     });
     $('phase-pick').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-phase]');
-      if (b && state.platform) { showView(b.dataset.phase); }
+      if (b && state.indexed) { showView(b.dataset.phase); }
     });
     $('mode-pick').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-mode]');
@@ -816,13 +1358,26 @@
     });
     $('btn-back').addEventListener('click', undo);
     $('btn-collapse-all').addEventListener('click', collapseAll);
-    $('btn-path').addEventListener('click', togglePathOnly);
+    $('btn-unhide').addEventListener('click', unhideNodes);
     $('page-size').addEventListener('change', function () {
       state.pageSize = +this.value;
       pref('cf.pageSize', this.value);
     });
-    $('btn-left').addEventListener('click', function () { togglePanel('cf-no-left', 'btn-left'); });
-    $('btn-right').addEventListener('click', function () { togglePanel('cf-no-right', 'btn-right'); });
+    $('btn-left').addEventListener('click', function () {
+      togglePanel('cf-no-left', 'btn-left');
+      if (!document.body.classList.contains('cf-no-left')) { $('q').focus(); }
+    });
+    $('btn-filters').addEventListener('click', function () {
+      var filter = $('filters');
+      if (document.body.classList.contains('cf-no-left')) { togglePanel('cf-no-left', 'btn-left'); }
+      filter.hidden = !filter.hidden;
+      this.setAttribute('aria-expanded', String(!filter.hidden));
+    });
+    $('btn-right').addEventListener('click', function () { setInspectorOpen($('detail').hidden); });
+    $('detail-close').addEventListener('click', function () { setInspectorOpen(false); $('btn-right').focus(); });
+    $('btn-pin-selection').addEventListener('click', function () { setPinned(selectedNodes(), true); });
+    $('btn-unpin-selection').addEventListener('click', function () { setPinned(selectedNodes(), false); });
+    $('btn-hide-selection').addEventListener('click', function () { hideNodes(selectedNodes()); });
     $('btn-max').addEventListener('click', function () { setMax(!document.body.classList.contains('cf-max')); });
     $('btn-full').addEventListener('click', function () {
       if (document.fullscreenElement) { document.exitFullscreen(); }
@@ -835,46 +1390,90 @@
     });
     document.addEventListener('keydown', function (ev) {
       var typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName);
-      if (ev.key === 'Escape' && document.body.classList.contains('cf-max') && !document.fullscreenElement) { setMax(false); }
+      if (ev.key === 'Escape' && !document.querySelector('dialog[open]')) {
+        var menu = document.querySelector('.cf-menu[open]');
+        if (menu) { menu.open = false; menu.querySelector('summary').focus(); }
+        else if (document.body.classList.contains('cf-max') && !document.fullscreenElement) { setMax(false); }
+        else if (!$('detail').hidden) { setInspectorOpen(false); }
+      }
       if (!typing && (ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'z') { ev.preventDefault(); undo(); }
+    });
+    document.addEventListener('click', function (ev) {
+      document.querySelectorAll('.cf-menu[open]').forEach(function (menu) {
+        if (!menu.contains(ev.target) || ev.target.closest('.cf-menu-popover button')) { menu.open = false; }
+      });
     });
     if (window.ResizeObserver) { new ResizeObserver(function () { cy.resize(); }).observe($('graph')); }
     restorePrefs();
-    $('btn-fit').addEventListener('click', function () { cy.fit(undefined, 30); });
-    $('btn-relayout').addEventListener('click', function () { layout(true); });
+    $('btn-fit').addEventListener('click', fitGraph);
+    $('btn-relayout').addEventListener('click', function () { remember(); layout(); });
+    $('btn-center').addEventListener('click', function () { centerNode(cy.getElementById(state.selected)); });
+    [['btn-zoom-out', 0.8], ['btn-zoom-in', 1.25]].forEach(function (item) {
+      $(item[0]).addEventListener('click', function () {
+        cy.zoom({ level: cy.zoom() * item[1], renderedPosition: { x: viewWidth() / 2, y: viewHeight() / 2 } });
+      });
+    });
     $('btn-png').addEventListener('click', function () {
       download('code-flow-' + state.platform + '.png', cy.png({ full: true, scale: 2, bg: cssVar('--tb-bg') }));
     });
     $('btn-json').addEventListener('click', exportJson);
+    $('btn-import').addEventListener('click', function () { $('file-json').click(); });
     $('file-json').addEventListener('change', function () { if (this.files[0]) { importJson(this.files[0]); } this.value = ''; });
     $('q').addEventListener('input', search);
     $('crumbs').addEventListener('click', function (ev) {
       var b = ev.target.closest('button[data-id]');
-      if (b) { focusNode(cy.getElementById(b.dataset.id).data()); }
+      if (b) {
+        select(b.dataset.id, state.preview);
+        centerNode(cy.getElementById(b.dataset.id));
+      }
+    });
+    $('detail').addEventListener('change', function (ev) {
+      if (!relationPage || !ev.target.matches('input[data-check]')) { return; }
+      var key = relationKey(relationPage.rows[+ev.target.dataset.check]);
+      if (ev.target.checked) { relationPage.checked.add(key); } else { relationPage.checked.delete(key); }
+      syncRelationChecks();
     });
     $('detail').addEventListener('click', function (ev) {
-      var id = this.dataset.id;
-      var act = ev.target.closest('[data-act]');
-      if (act && act.dataset.act === 'callers') { addCallers(id); }
-      if (act && act.dataset.act === 'code') { showCode(id); }
-      if (act && act.dataset.act === 'copy' && navigator.clipboard) { navigator.clipboard.writeText(id).then(function () { toast('已複製'); }); }
-      var li = ev.target.closest('li[data-id]');
-      if (li) {
-        var target = li.dataset.id;
-        if (cy.getElementById(target).empty()) {
-          api('/api/node', { platform: state.platform, node: target }).then(function (r) {
-            remember();
-            addNode(r.node, id);
-            var e = (r.node.incoming || []).concat(r.node.outgoing || []).filter(function (x) { return x.node.id === id; })[0];
-            if (e) {
-              var out = (r.node.incoming || []).indexOf(e) >= 0;
-              addEdge({ src: out ? id : target, dst: out ? target : id, kind: e.kind, confidence: e.confidence });
-            }
-            applyFilters(); applyPathOnly(); layout(false); focusNode(r.node);
-          }).catch(showError);
-        } else {
-          focusNode(cy.getElementById(target).data());
-        }
+      if (!detailNode) { return; }
+      var id = detailNode.id, node = cy.getElementById(id);
+      var target = ev.target.closest('[data-act], [data-tab], [data-relation]');
+      if (!target) { return; }
+      if (target.dataset.tab) { showInspectorTab(target.dataset.tab); return; }
+      if (target.dataset.relation != null && relationPage) {
+        var direction = relationPage.direction, related = relationPage.rows[+target.dataset.relation].node;
+        select(related.id, related);
+        loadRelations(direction);
+        showInspectorTab('relations');
+        return;
+      }
+      switch (target.dataset.act) {
+        case 'expand': onTap(node); break;
+        case 'pin': setPinned(node, !node.locked()); break;
+        case 'hide': hideNodes(node); break;
+        case 'add':
+          previewOnCanvas(detailNode, false).select();
+          state.preview = null;
+          renderInspectorHeading();
+          updateButtons();
+          break;
+        case 'up':
+        case 'down':
+          var dir = target.dataset.act === 'up' ? 'in' : 'out';
+          if (!relationPage || relationPage.direction !== dir) { loadRelations(dir); }
+          showInspectorTab('relations');
+          break;
+        case 'more-relations': loadRelations(relationPage.direction, true); break;
+        case 'select-relations': selectRelations(); break;
+        case 'select-relation-group': selectRelations(target.dataset.kind); break;
+        case 'add-relations': addCheckedRelations(); break;
+        case 'add-direction': addAllRelations([relationPage.direction]); break;
+        case 'neighborhood': addAllRelations(['in', 'out']); break;
+        case 'paths': showInspectorTab('paths'); break;
+        case 'search-paths': loadBootPaths($('path-phase').value, $('path-guess').checked); break;
+        case 'add-path': addBootRoute(+target.dataset.route, target.dataset.membership === 'true'); break;
+        case 'copy':
+          if (navigator.clipboard) { navigator.clipboard.writeText(id).then(function () { toast('已複製'); }).catch(showError); }
+          break;
       }
     });
     var theme = $('theme-toggle');

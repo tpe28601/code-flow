@@ -1265,12 +1265,79 @@ class WebTests(Base):
     def test_health_and_children(self):
         status, data = self.request("GET", "/api/health")
         self.assertEqual((status, data["id"]), (200, "code-flow"))
+        status, data = self.request("GET", "/api/platforms")
+        self.assertEqual((status, data["graphQueries"]), (200, True))
         status, data = self.request("GET", "/api/children?platform=PlatformA&node=phase:PEI")
         self.assertEqual(data["nodes"][0]["name"], "PlatPei")
         status, data = self.request("GET", "/api/children?platform=PlatformA&node=phase:DXE&limit=1")
         self.assertEqual((len(data["nodes"]), data["more"]), (1, True))
         status, data = self.request("GET", "/api/children?platform=PlatformA&node=phase:DXE&limit=0")  # no limit
         self.assertEqual((len(data["nodes"]), data["more"]), (2, False))
+
+    def test_children_pages_cross_relationship_groups_without_skipping(self):
+        node = self.flow.lookup("gEfiCpuArchProtocolGuid")["id"]
+        path = f"/api/children?platform=PlatformA&node={node}"
+        offset, kinds = 0, []
+        for _ in range(5):
+            status, page = self.request("GET", f"{path}&limit=1&offset={offset}")
+            self.assertEqual(status, 200)
+            self.assertEqual(len(page["edges"]), 1)
+            kinds.append(page["edges"][0]["kind"])
+            offset = page["offset"]
+            if not page["more"]:
+                break
+        self.assertEqual(kinds, ["installs", "implemented_by", "implemented_by", "depends_on", "locates"])
+        self.assertFalse(page["more"])
+
+    def test_relations_query_both_directions_with_evidence(self):
+        path = "/api/relations?platform=PlatformA&node=InitializeCpu"
+        status, upstream = self.request("GET", f"{path}&direction=in")
+        self.assertEqual(status, 200)
+        call = next(edge for edge in upstream["relations"] if edge["kind"] == "calls_via_protocol")
+        self.assertEqual(call["node"]["name"], "TimerDriverInitialize")
+        self.assertTrue(call["at"])
+        status, downstream = self.request("GET", f"{path}&direction=out")
+        self.assertEqual(status, 200)
+        self.assertIn("SampleLibHelper", [edge["node"]["name"] for edge in downstream["relations"]])
+        self.assertEqual(self.request("GET", f"{path}&direction=elsewhere")[0], 400)
+
+    def test_boot_paths_trace_library_function_to_dispatch(self):
+        path = "/api/boot-paths?platform=PlatformA&node=SampleLibInner&phase=DXE"
+        status, data = self.request("GET", path)
+        self.assertEqual(status, 200)
+        route = data["paths"][0]
+        self.assertEqual(route["phase"], "DXE")
+        self.assertEqual([node["name"] for node in route["nodes"]],
+                         ["DXE", "TimerDxe", "TimerDriverInitialize", "InitializeCpu", "SampleLibHelper", "SampleLibInner"])
+        self.assertEqual(route["edges"][0]["kind"], "dispatch")
+        self.assertTrue(route["edges"][-1]["at"])
+        self.assertEqual(data["membership"], [])
+
+    def test_boot_paths_distinguish_module_membership_from_indexed_routes(self):
+        path = "/api/boot-paths?platform=PlatformA&node=InitializeCpu"
+        status, data = self.request("GET", f"{path}&phase=DXE")
+        self.assertEqual(status, 200)
+        self.assertEqual([node["name"] for node in data["membership"][0]["nodes"]],
+                         ["DXE", "CpuDxe", "InitializeCpu"])
+        self.assertEqual(data["membership"][0]["edges"][-1]["kind"], "contains")
+        status, data = self.request("GET", f"{path}&phase=PEI")
+        self.assertEqual(status, 200)
+        self.assertEqual((data["paths"], data["membership"]), ([], []))
+        self.assertEqual(self.request("GET", f"{path}&phase=Unknown")[0], 400)
+
+    def test_dispatch_groups_and_group_specific_pages(self):
+        status, data = self.request("GET", "/api/dispatch?platform=PlatformA&node=phase:DXE")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["groups"], [{"fv": "DXEFV", "count": 2}])
+        self.assertEqual(data["first"]["name"], "CpuDxe")
+        self.assertEqual(data["last"]["name"], "TimerDxe")
+        path = "/api/children?platform=PlatformA&node=phase:DXE&limit=1"
+        status, page = self.request("GET", f"{path}&fv=DXEFV&offset=1")
+        self.assertEqual(status, 200)
+        self.assertEqual([node["name"] for node in page["nodes"]], ["TimerDxe"])
+        status, page = self.request("GET", f"{path}&fv=PEIFV")
+        self.assertEqual(status, 200)
+        self.assertEqual(page["nodes"], [])
 
     def test_reindex_while_serving(self):
         headers = {"Content-Type": "application/json", "X-Toolbox-Request": "1"}

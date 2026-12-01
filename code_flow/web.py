@@ -104,7 +104,8 @@ class Api:
         if method == "GET" and path == "/api/info":
             return 200, {**self.manifest, "dataDir": str(self.data)}
         if method == "GET" and path == "/api/platforms":
-            return 200, {"ok": True, "platforms": platforms.list_all(self.data), "job": self.job.state}
+            return 200, {"ok": True, "platforms": platforms.list_all(self.data), "job": self.job.state,
+                         "graphQueries": True, "bootPaths": True}
         if method == "POST" and path == "/api/platforms":
             record = platforms.add(self.data, body.get("name"), body.get("repo") or "", body.get("buildDir") or None,
                                    body.get("fdf") or None, body.get("infList") or None,
@@ -128,7 +129,15 @@ class Api:
             # limit 0 means "no limit"; still capped so one click can't freeze the browser.
             limit = int(q.get("limit") or 50)
             limit = CHILD_CAP if limit <= 0 else min(limit, CHILD_CAP)
-            return 200, {"ok": True, **flow.children(q.get("node", ""), limit, max(0, offset))}
+            return 200, {"ok": True, **flow.children(q.get("node", ""), limit, max(0, offset), fv=q.get("fv"))}
+        if method == "GET" and path == "/api/dispatch":
+            return 200, {"ok": True, **flow.dispatch_groups(q.get("node", ""))}
+        if method == "GET" and path == "/api/relations":
+            limit = max(1, min(100, int(q.get("limit") or 30)))
+            offset = max(0, int(q.get("offset") or 0))
+            return 200, {"ok": True, **flow.relations(q.get("node", ""), q.get("direction"), limit, offset)}
+        if method == "GET" and path == "/api/boot-paths":
+            return 200, {"ok": True, **flow.boot_paths(q.get("node", ""), q.get("phase", ""), q.get("guess") == "1")}
         if method == "GET" and path == "/api/node":
             return 200, {"ok": True, "node": flow.get_node(q.get("node", ""))}
         if method == "GET" and path == "/api/search":

@@ -7,11 +7,13 @@ import re
 
 from code_flow import db, platforms
 from code_flow.paths import ToolError, read_text
+from code_flow.sources import PHASES
 
 FLOW_KINDS = ("calls", "calls_via_protocol", "registers", "entry", "notify", "smi_handler", "implemented_by",
               "fp_assign")
 ALL_KINDS = FLOW_KINDS + ("installs", "locates", "depends_on", "reads_pcd", "writes_pcd", "next", "uses_table",
                           "table_fn")
+BOOT_ROUTE_KINDS = FLOW_KINDS + ("installs", "uses_table", "table_fn", "reads_pcd", "writes_pcd")
 CONFIDENCE_RANK = {"exact": 0, "rule": 1, "guess": 2}
 MAX_LIMIT = 200
 
@@ -101,13 +103,21 @@ class Flow:
         marks = ",".join("?" * len(kinds))
         rows = self.conn.execute(
             f"SELECT e.*, n.id nid FROM edges e JOIN nodes n ON n.id = e.{other} "
-            f"WHERE e.{col}=? AND e.kind IN ({marks}) ORDER BY e.kind, e.line LIMIT ? OFFSET ?",
+            f"WHERE e.{col}=? AND e.kind IN ({marks}) ORDER BY e.kind, e.line, e.rowid LIMIT ? OFFSET ?",
             (nid, *kinds, limit + 1, offset)).fetchall()
         more = len(rows) > limit
         out = []
         for row in rows[:limit]:
             out.append((row, self.get_row(row["nid"])))
         return out, more
+
+    def relations(self, ref, direction, limit, offset):
+        if direction not in ("in", "out"):
+            raise ToolError("INVALID_ARGUMENTS", "direction 必須是 in 或 out。")
+        row = self.lookup(ref)
+        edges, more = self.edges(row["id"], direction, limit=limit, offset=offset)
+        return {"node": self.brief(row), "relations": [self.edge_dict(edge, other) for edge, other in edges],
+                "more": more, "offset": offset + len(edges)}
 
     # ---------- MCP-facing tools ----------
     def get_node(self, ref):
@@ -226,6 +236,77 @@ class Flow:
                 "orderSource": pos["source"],
                 "neighbors": [{"seq": r["seq"], "name": self.module_name(r["module"]), "fv": r["fv"]} for r in around]}
 
+    def boot_paths(self, ref, phase="", include_guess=False):
+        """Find one shortest indexed route from dispatch to the selected node per phase."""
+        phase = phase.upper()
+        if phase and phase not in PHASES:
+            raise ToolError("INVALID_ARGUMENTS", "找不到指定的開機階段。")
+        start = self.lookup(ref)
+        goals = [phase] if phase else PHASES
+        result = {"node": self.brief(start), "paths": [], "membership": [], "truncated": False}
+        if start["kind"] == "phase":
+            if start["name"] in goals:
+                result["paths"].append({"phase": start["name"], "nodes": [self.brief(start)], "edges": []})
+            return result
+
+        dispatched = {}
+        for row in self.conn.execute("SELECT * FROM dispatch ORDER BY seq, rowid"):
+            if row["phase"] in goals:
+                dispatched.setdefault(row["module"], {}).setdefault(row["phase"], row)
+        available = {p for phases in dispatched.values() for p in phases}
+        start_id = start["id"]
+        owner = start["module"]
+        for pos in dispatched.get(owner, {}).values():
+            if owner != start_id:
+                result["membership"].append(self._boot_route(pos, [owner, start_id], [
+                    {"src": owner, "dst": start_id, "kind": "contains", "confidence": "exact"}]))
+
+        queue, onward, found = deque([(start_id, 0)]), {start_id: None}, {}
+        marks = ",".join("?" * len(BOOT_ROUTE_KINDS))
+        confidence_filter = "" if include_guess else " AND confidence != 'guess'"
+        incoming = (f"SELECT * FROM edges WHERE dst=? AND kind IN ({marks})" + confidence_filter +
+                    " ORDER BY CASE confidence WHEN 'exact' THEN 0 WHEN 'rule' THEN 1 ELSE 2 END, kind, line, rowid")
+        max_depth, node_budget = 12, 4000
+        while queue and len(found) < len(available):
+            nid, depth = queue.popleft()
+            for hit_phase, pos in dispatched.get(nid, {}).items():
+                if hit_phase not in found:
+                    ids, edges = [nid], []
+                    while onward[ids[-1]] is not None:
+                        dst, row = onward[ids[-1]]
+                        edge = self.edge_dict(row, self.get_row(dst))
+                        edge.pop("node")
+                        edges.append({"src": row["src"], "dst": dst, **edge})
+                        ids.append(dst)
+                    found[hit_phase] = self._boot_route(pos, ids, edges)
+            if len(found) == len(available):
+                break
+            if depth >= max_depth or len(onward) >= node_budget:
+                result["truncated"] = True
+                continue
+            for edge in self.conn.execute(incoming, (nid, *BOOT_ROUTE_KINDS)):
+                other = edge["src"]
+                if other in onward:
+                    continue
+                if len(onward) >= node_budget:
+                    result["truncated"] = True
+                    break
+                onward[other] = (nid, edge)
+                queue.append((other, depth + 1))
+        result["paths"] = [found[p] for p in goals if p in found]
+        if len(found) == len(available):
+            result["truncated"] = False
+        return result
+
+    def _boot_route(self, dispatch, ids, edges):
+        phase = dispatch["phase"]
+        phase_id = "phase:" + phase
+        nodes = [{"id": phase_id, "name": phase, "kind": "phase"}]
+        nodes.extend(self.brief(self.get_row(nid)) for nid in ids)
+        nodes[1].update(seq=dispatch["seq"], fv=dispatch["fv"])
+        first = {"src": phase_id, "dst": ids[0], "kind": "dispatch", "confidence": "exact"}
+        return {"phase": phase, "source": dispatch["source"], "nodes": nodes, "edges": [first, *edges]}
+
     def find_entry(self, keywords, limit=20):
         """Search names and string literals inside the build set; return where each hit sits in the boot flow."""
         words = [w for w in re.split(r"[\s,;]+", keywords or "") if len(w) >= 2][:8]
@@ -316,27 +397,52 @@ class Flow:
                 "lines": [f"{n:>5}  {lines[n - 1]}" for n in range(start, min(end, len(lines)) + 1)]}
 
     # ---------- web-facing ----------
-    def children(self, nid, limit=50, offset=0):
+    def dispatch_span(self, phase):
+        span = self.conn.execute("SELECT COUNT(*) c, MIN(seq) lo, MAX(seq) hi FROM dispatch WHERE phase=?",
+                                 (phase,)).fetchone()
+        out = {"total": span["c"]}
+        for key, seq in (("first", span["lo"]), ("last", span["hi"])):
+            hit = self.conn.execute("SELECT * FROM dispatch WHERE phase=? AND seq=?", (phase, seq)).fetchone()
+            if hit:
+                out[key] = {**self.brief(self.get_row(hit["module"])), "seq": hit["seq"], "fv": hit["fv"]}
+        return out
+
+    def dispatch_groups(self, nid):
+        row = self.lookup(nid, ("phase",))
+        groups = self.conn.execute("SELECT COALESCE(fv, '') fv, COUNT(*) count FROM dispatch WHERE phase=? "
+                                   "GROUP BY COALESCE(fv, '') ORDER BY MIN(seq), fv", (row["name"],))
+        return {"groups": [dict(group) for group in groups], **self.dispatch_span(row["name"])}
+
+    def child_edges(self, nid, directions, limit, offset):
+        # Page the ordered union of relationship groups, so offsets never skip later groups.
+        if not directions:
+            return []
+        queries, args = [], []
+        for order, (direction, kinds) in enumerate(directions):
+            col, other = ("src", "dst") if direction == "out" else ("dst", "src")
+            marks = ",".join("?" * len(kinds))
+            queries.append(f"SELECT e.*, n.id nid, ? group_order, e.rowid ordinal FROM edges e "
+                           f"JOIN nodes n ON n.id=e.{other} WHERE e.{col}=? AND e.kind IN ({marks})")
+            args.extend((order, nid, *kinds))
+        query = " UNION ALL ".join(queries) + " ORDER BY group_order, kind, line, ordinal LIMIT ? OFFSET ?"
+        return self.conn.execute(query, (*args, limit + 1, offset)).fetchall()
+
+    def children(self, nid, limit=50, offset=0, fv=None):
         row = self.get_row(nid)
         kind = row["kind"]
         nodes, edges, extra = [], [], {}
         more = False
         if kind == "phase":
-            rows = self.conn.execute("SELECT * FROM dispatch WHERE phase=? ORDER BY seq LIMIT ? OFFSET ?",
-                                     (row["name"], limit + 1, offset)).fetchall()
+            group_filter = " AND COALESCE(fv, '')=?" if fv is not None else ""
+            args = (row["name"], fv) if fv is not None else (row["name"],)
+            rows = self.conn.execute("SELECT * FROM dispatch WHERE phase=?" + group_filter +
+                                     " ORDER BY seq LIMIT ? OFFSET ?", (*args, limit + 1, offset)).fetchall()
             more = len(rows) > limit
             for r in rows[:limit]:
                 node = self.get_row(r["module"])
                 nodes.append({**self.brief(node), "seq": r["seq"], "fv": r["fv"]})
                 edges.append({"src": nid, "dst": node["id"], "kind": "contains", "confidence": "exact"})
-            # The UI marks where the phase starts and ends even before the last page is loaded.
-            span = self.conn.execute("SELECT COUNT(*) c, MIN(seq) lo, MAX(seq) hi FROM dispatch WHERE phase=?",
-                                     (row["name"],)).fetchone()
-            extra = {"total": span["c"]}
-            for key, seq in (("first", span["lo"]), ("last", span["hi"])):
-                hit = self.conn.execute("SELECT * FROM dispatch WHERE phase=? AND seq=?", (row["name"], seq)).fetchone()
-                if hit:
-                    extra[key] = {**self.brief(self.get_row(hit["module"])), "seq": hit["seq"], "fv": hit["fv"]}
+            extra = self.dispatch_span(row["name"])
         else:
             directions = {"module": [("out", ("entry", "depends_on"))],
                           "library": [("out", ("entry",))],
@@ -349,22 +455,12 @@ class Flow:
                           "guid": [("in", ("installs",)), ("out", ("notify", "smi_handler")), ("in", ("locates",))],
                           "event": [("out", ("notify",))], "smi": [("out", ("smi_handler",))],
                           "pcd": [("in", ("reads_pcd", "writes_pcd"))]}.get(kind, [])
-            budget = limit
-            for direction, kinds in directions:
-                items, part_more = self.edges(nid, direction, kinds, limit=budget, offset=offset)
-                more = more or part_more
-                for e, n in items:
-                    nodes.append(self.brief(n))
-                    edge = {"src": e["src"], "dst": e["dst"], "kind": e["kind"], "confidence": e["confidence"]}
-                    if e["file"]:
-                        edge["at"] = f"{e['file']}:{e['line']}" if e["line"] else e["file"]
-                    if e["snippet"]:
-                        edge["code"] = e["snippet"]
-                    edges.append(edge)
-                budget = max(0, limit - len(nodes))
-                if not budget:
-                    more = True
-                    break
+            rows = self.child_edges(nid, directions, limit, offset)
+            more = len(rows) > limit
+            for row_edge in rows[:limit]:
+                edge = self.edge_dict(row_edge, self.get_row(row_edge["nid"]))
+                nodes.append(edge.pop("node"))
+                edges.append({"src": row_edge["src"], "dst": row_edge["dst"], **edge})
         return {"node": self.brief(row), "nodes": nodes, "edges": edges, "more": more, "offset": offset + limit, **extra}
 
     def search(self, q, limit=30):
