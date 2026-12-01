@@ -65,8 +65,9 @@
         <button id="btn-left" class="tb-btn tb-btn--sm" type="button" aria-controls="search-panel" aria-expanded="true"
           title="搜尋與篩選側欄">☰ 側欄</button>
         <div id="phase-pick" class="cf-phase-controls">
-          <div class="tb-seg" role="group" aria-label="開機階段" title="跳到該階段（不清空畫布）；Shift＋點選＝只看這個階段">
-            <button class="tb-seg__btn" type="button" data-phase="" aria-pressed="true">全部</button>
+          <span class="cf-tool-label" id="phase-pick-label">跳到階段</span>
+          <div class="tb-seg" role="group" aria-labelledby="phase-pick-label" title="在目前的畫布上跳到該階段（不清空）">
+            <button class="tb-seg__btn" type="button" data-phase="" aria-pressed="true" title="SEC → PEI → DXE → BDS 的概覽">開機概覽</button>
             <button class="tb-seg__btn" type="button" data-phase="SEC" aria-pressed="false">SEC</button>
             <button class="tb-seg__btn" type="button" data-phase="PEI" aria-pressed="false">PEI</button>
             <button class="tb-seg__btn" type="button" data-phase="DXE" aria-pressed="false">DXE</button>
@@ -75,7 +76,9 @@
           <button id="btn-log" class="tb-btn tb-btn--sm" type="button" aria-pressed="false" aria-controls="log-panel"
             title="貼上開機 log，逐行看每一行是哪裡印的">Log</button>
           <button class="tb-btn tb-btn--sm" type="button" data-phase="SMM" aria-pressed="false"
-            aria-label="SMM（系統管理模式）" title="跳到系統管理模式的模組清單；Shift＋點選＝只看 SMM">SMM 模式</button>
+            aria-label="SMM（系統管理模式）" title="跳到系統管理模式的模組清單">SMM 模式</button>
+          <button id="btn-only-phase" class="tb-btn tb-btn--sm" type="button" hidden
+            title="清掉其他階段，只留這個階段重新展開（可復原；熟手也可 Shift＋點階段）">只看</button>
         </div>
         </div>
         <div class="cf-tool-group" role="group" aria-label="編輯">
@@ -130,13 +133,13 @@
           <button id="btn-zoom-out" class="tb-btn tb-btn--sm" type="button" aria-label="縮小">−</button>
           <button id="btn-zoom-in" class="tb-btn tb-btn--sm" type="button" aria-label="放大">＋</button>
           <button id="btn-center" class="tb-btn tb-btn--sm" type="button" disabled>定位</button>
-          <button id="btn-fit" class="tb-btn tb-btn--sm" type="button">全圖</button>
+          <button id="btn-fit" class="tb-btn tb-btn--sm" type="button" title="把畫布上所有節點縮放到畫面內（F）">縮放至全圖</button>
           <button id="btn-relayout" class="tb-btn tb-btn--sm" type="button">重排</button>
         </div>
         <details class="cf-legend-pop" id="legend-pop">
           <summary class="tb-btn tb-btn--sm" title="節點顏色與連線樣式">? 圖例</summary>
           <div class="cf-legend-box"><div class="cf-legend" id="legend"></div>
-            <p class="cf-keys tb-small tb-muted">鍵盤：方向鍵移動選取、Enter 展開、Backspace 收合、空白鍵細節、/ 搜尋、F 全圖、Ctrl+Z 復原</p></div>
+            <p class="cf-keys tb-small tb-muted">鍵盤：方向鍵移動選取、Enter 展開、Backspace 收合、空白鍵細節、/ 搜尋、F 縮放至全圖、Ctrl+Z 復原</p></div>
         </details>
         <aside class="cf-detail" id="detail" aria-label="節點或連線細節" hidden>
           <div class="cf-detail-header">
@@ -176,6 +179,8 @@
         </div>
         <div id="log-alt" class="cf-log-alt tb-small" hidden></div>
         <div id="log-empty" class="cf-log-empty tb-muted">開啟或貼上一份 DEBUG 開機 log。之後用 ↑ ↓ 一行一行看，畫布會標出那一行是哪個函式印的，以及從開機階段走到那裡的路徑。</div>
+        <div id="log-nomatch" class="cf-log-empty cf-log-nomatch" hidden>這份 log 沒有對到目前平台的程式碼。
+          <button id="log-show-all" class="tb-btn tb-btn--sm" type="button">顯示全部</button></div>
         <div id="log-view" class="cf-log-view" tabindex="0" role="listbox" aria-label="log 內容" hidden><div id="log-rows"></div></div>
       </section>
       <nav id="crumbs" class="cf-crumbs" aria-label="目前路徑"></nav>

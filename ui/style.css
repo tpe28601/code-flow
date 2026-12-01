@@ -74,6 +74,7 @@ body.cf { margin: 0; height: 100vh; display: flex; flex-direction: column; backg
 .cf-crumbs { padding: var(--tb-space-2) var(--tb-space-3); border-top: 1px solid var(--tb-border); font-size: var(--tb-fs-sm); color: var(--tb-muted); white-space: nowrap; overflow-x: auto; }
 .cf-crumbs button { background: none; border: 0; color: var(--tb-accent); cursor: pointer; font: inherit; padding: 0 2px; user-select: none; }
 .cf-crumbs button[aria-current="location"] { text-decoration: underline; text-underline-offset: .18em; }
+.cf-tool-label { font-size: var(--tb-fs-xs); color: var(--tb-muted); white-space: nowrap; }
 .cf-crumb-label { margin-inline-end: 6px; }
 .cf-crumb-log { font-style: italic; color: var(--tb-muted); }
 
@@ -84,8 +85,8 @@ body.cf { margin: 0; height: 100vh; display: flex; flex-direction: column; backg
 .cf-results .cf-sub { display: block; font-size: var(--tb-fs-xs); color: var(--tb-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cf-results .cf-hit { display: flex; align-items: stretch; gap: 2px; }
 .cf-results .cf-hit > button[data-i] { flex: 1; min-width: 0; }
-.cf-results .cf-hit-peek { flex: none; width: 28px !important; padding: 0 !important; text-align: center !important; color: var(--tb-muted) !important; opacity: .55; }
-.cf-results .cf-hit:hover .cf-hit-peek, .cf-results .cf-hit-peek:focus-visible { opacity: 1; }
+.cf-results .cf-hit-peek { flex: none; width: auto !important; padding: 0 8px !important; text-align: center !important; font-size: var(--tb-fs-xs); color: var(--tb-accent) !important; border-left: 1px solid var(--tb-border) !important; }
+.cf-results .cf-hit-act { float: right; margin-inline-start: 6px; font-size: var(--tb-fs-xs); color: var(--tb-muted); }
 .cf-results .cf-hit-group { margin: var(--tb-space-2) 0 2px; padding: 0 8px; font-size: var(--tb-fs-xs); font-weight: 600; color: var(--tb-muted); }
 .cf-relation-dir { width: 100%; margin: var(--tb-space-2) 0; }
 .cf-relation-dir .tb-seg__btn { flex: 1; white-space: nowrap; }
@@ -215,6 +216,8 @@ body.cf-no-left .cf-body, body.cf-max .cf-body { grid-template-columns: minmax(0
 .cf-log-alt button { background: none; border: 0; padding: 0 4px; color: var(--tb-accent); cursor: pointer; font: inherit; }
 .cf-log-alt button .cf-sub { display: inline; color: var(--tb-muted); }
 .cf-log-empty { padding: var(--tb-space-3); font-size: var(--tb-fs-sm); }
+.cf-log-nomatch { text-align: center; color: var(--tb-muted); }
+.cf-log-nomatch button { margin-inline-start: var(--tb-space-2); }
 .cf-log-view { flex: 1; min-height: 0; overflow: auto; position: relative; font-family: var(--tb-mono); font-size: 12px; outline: none; }
 .cf-log-view:focus-visible { box-shadow: inset 0 0 0 2px var(--tb-accent); }
 #log-rows { box-sizing: border-box; }

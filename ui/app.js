@@ -463,6 +463,11 @@
       b.setAttribute('aria-pressed', b.dataset.phase === at ? 'true' : 'false');
       b.disabled = !state.indexed;
     });
+    refreshHitLabels();
+    // 只看 <phase>: offered once a phase button jumped somewhere on a canvas that holds more than that phase.
+    var only = $('btn-only-phase'), target = state.jumpPhase;
+    only.hidden = !state.indexed || !target || state.phase === target;
+    only.textContent = '只看 ' + (target || '');
   }
 
   // ---- 開機階段畫面 ----
@@ -532,7 +537,7 @@
     state.jumpPhase = phase;
     if (pref('cf.jumpHint') !== '1') {
       pref('cf.jumpHint', '1');
-      toast('階段按鈕會在目前畫面上跳到該階段，不會清空。要只看這個階段，請按住 Shift 再點。');
+      toast('階段按鈕會在目前畫面上跳到該階段，不會清空。要只看這個階段，按旁邊的「只看」。');
     }
     if (!phase) {
       var added = [];
@@ -1010,20 +1015,23 @@
     var id = detailNode.id, element = cy.getElementById(id);
     var tools = $('detail-actions'), focused = tools.contains(document.activeElement) && document.activeElement.dataset.act;
     var actions = '';
-    // Two main actions: 展開下游 (same as a double-click) and 展開上游. Both toggle. The rest sits under 更多.
+    // Three fixed toggles: 下游 (same as a double-click), 上游, 上下游一層. Each opens and closes in the
+    // same place, and its label names the direction. The rest sits under 更多.
     var onCanvas = element.nonempty() && !element.hasClass('cf-hidden-node'), more = '';
     var opened = state.neighborhoods[id], related = detailNode.kind !== 'fv';
     if (!onCanvas) {
       actions = detailButton('add', '加入畫布');
     } else {
       var busy = !!pendingExpand[id];
-      actions = detailButton('expand', busy ? '載入中…' : state.expanded[id] ? '收合下游 ▾' : '展開下游 ▾',
-        ' aria-pressed="' + !!state.expanded[id] + '" title="和雙擊節點一樣"' + (busy ? ' disabled' : ''));
+      actions = detailButton('expand', busy ? '載入中…' : state.expanded[id] ? '收合下游' : '展開下游',
+        ' aria-pressed="' + !!state.expanded[id] + '" title="它呼叫、用到的節點（和雙擊節點一樣）"' + (busy ? ' disabled' : ''));
     }
     if (related) {
-      actions += detailButton('upstream', opened ? (opened === 'in' ? '收合上游 ▴' : '收合上下游') : activeBulk ? '載入中…' : '展開上游 ▴',
-        ' aria-pressed="' + !!opened + '" title="把直接呼叫、使用它的節點加到上方"' + (!opened && activeBulk ? ' disabled' : ''));
-      if (!opened) { more += detailButton('neighborhood', '展開一層上下游', activeBulk ? ' disabled' : ''); }
+      var loading = !opened && activeBulk;
+      actions += detailButton('upstream', opened === 'in' ? '收合上游' : loading ? '載入中…' : '展開上游',
+        ' aria-pressed="' + (opened === 'in') + '" title="呼叫、使用它的節點"' + (loading ? ' disabled' : '')) +
+        detailButton('neighborhood', opened === 'both' ? '收合上下游一層' : loading ? '載入中…' : '展開上下游一層',
+        ' aria-pressed="' + (opened === 'both') + '" title="上游和下游各一層"' + (loading ? ' disabled' : ''));
     }
     if (onCanvas) {
       more += detailButton('pin', element.locked() ? '解除固定' : '固定位置') + detailButton('hide', '隱藏') +
@@ -1540,6 +1548,18 @@
   }
 
   var searchTimer = null, searchRevision = 0;
+  // Each search hit says what a click does: 加入 (adds it) or 定位 (already drawn, just go there).
+  var searchHits = [];
+  function refreshHitLabels() {
+    Array.prototype.forEach.call($('results').querySelectorAll('button[data-i]'), function (button) {
+      var hit = searchHits[+button.dataset.i], label = button.querySelector('.cf-hit-act');
+      if (!hit || !label || !cy) { return; }
+      var drawn = cy.getElementById(hit.id), onCanvas = drawn.nonempty() && !drawn.hasClass('cf-hidden-node');
+      label.textContent = onCanvas ? '定位' : '加入';
+      button.title = onCanvas ? '已在畫布上：定位到它' : '加入畫布並定位';
+    });
+  }
+
   function search() {
     var q = $('q').value.trim(), platform = state.platform, revision = ++searchRevision;
     clearTimeout(searchTimer);
@@ -1549,6 +1569,7 @@
       $('results').innerHTML = '<li class="tb-muted">搜尋中…</li>';
       api('/api/search', { platform: platform, q: q }).then(function (r) {
         if (revision !== searchRevision || platform !== state.platform) { return; }
+        searchHits = r.results;
         // Node hits first, then debug-string hits ("在 X 裡找到字串"), so a name listed twice is not confusing.
         var seen = new Set(), nodes = [], strings = [];
         r.results.forEach(function (n, i) {
@@ -1558,11 +1579,13 @@
         function row(i) {
           var n = r.results[i], where = [n.phase, n.module].filter(Boolean).join(' › ') || n.at || '';
           var title = n.string ? '在 ' + esc(n.name) + ' 裡找到字串' : esc(n.name);
-          return '<li class="cf-hit"><button type="button" data-i="' + i + '" title="加入畫布並定位"><span class="cf-kind cf-k-' +
+          var drawn = cy.getElementById(n.id), onCanvas = drawn.nonempty() && !drawn.hasClass('cf-hidden-node');
+          return '<li class="cf-hit"><button type="button" data-i="' + i + '" title="' + (onCanvas ? '已在畫布上：定位到它' : '加入畫布並定位') +
+            '"><span class="cf-hit-act">' + (onCanvas ? '定位' : '加入') + '</span><span class="cf-kind cf-k-' +
             esc(n.kind) + '">' + esc(KIND_LABEL[n.kind] || n.kind) + '</span> ' + title + '<span class="cf-sub">' +
             esc(n.string || where) + '</span>' + (n.string && where ? '<span class="cf-sub">' + esc(where) + '</span>' : '') +
-            '</button><button class="cf-hit-peek" type="button" data-peek="' + i + '" title="只預覽，不加入畫布" aria-label="只預覽 ' +
-            esc(n.name) + '">↗</button></li>';
+            '</button><button class="cf-hit-peek" type="button" data-peek="' + i + '" title="只看細節，不改動畫布" aria-label="預覽 ' +
+            esc(n.name) + '">預覽</button></li>';
         }
         var html = nodes.map(row).join('');
         if (strings.length) {
@@ -1782,6 +1805,10 @@
     var only = $('log-only').checked;
     logState.visible = only ? logState.order.slice() : logState.lines.map(function (_, i) { return i + 1; });
     $('log-rows').style.height = (logState.visible.length * LOG_ROW) + 'px';
+    // 只看對到的行 with nothing matched would leave a blank list: say so and offer the way back here.
+    var none = only && logState.lines.length > 0 && !logState.visible.length;
+    $('log-nomatch').hidden = !none;
+    if (none) { $('log-show-all').textContent = '顯示全部 ' + logState.lines.length + ' 行'; }
     renderLogRows();
     updateLogButtons();
   }
@@ -1981,7 +2008,24 @@
       if (file.size > LOG_MAX_BYTES) { toast('log 超過 24 MB，請先擷取需要的那一段。'); return; }
       file.text().then(function (text) { $('log-input').value = ''; loadLogText(text); }).catch(showError);
     });
+    $('log-show-all').addEventListener('click', function () {
+      $('log-only').checked = false;
+      refreshLogRows();
+      $('log-view').focus();
+    });
     $('log-only').addEventListener('change', function () { refreshLogRows(); scrollLogTo(logState.at); });
+    // Unticking 保留走過的路徑 tidies the canvas right away: only the current line's path stays (plus what
+    // the user expanded or pinned), so the before/after can be compared on the same line.
+    $('log-keep').addEventListener('change', function () {
+      if (this.checked || !cy) { return; }
+      var trail = cy.nodes('.cf-log-trail').map(function (n) { return n.id(); });
+      if (!trail.length) { return; }
+      remember();
+      dropLogNodes(trail);
+      cy.nodes('.cf-log-seen').removeClass('cf-log-seen');
+      applyFilters();
+      updateButtons();
+    });
     $('log-prev').addEventListener('click', function () { stepLog(-1); });
     $('log-next').addEventListener('click', function () { stepLog(1); });
     $('log-view').addEventListener('scroll', function () { requestAnimationFrame(renderLogRows); });
@@ -2317,7 +2361,7 @@
       logState.loadToken++;
       logState.stats = '';
       logState.lines = []; logState.map = {}; logState.order = []; logState.visible = []; logState.at = -1;
-      $('log-view').hidden = true; $('log-empty').hidden = false; $('log-alt').hidden = true; $('log-stats').textContent = '';
+      $('log-view').hidden = true; $('log-empty').hidden = false; $('log-nomatch').hidden = true; $('log-alt').hidden = true; $('log-stats').textContent = '';
       clearInspector();
       search();
       try { localStorage.setItem('cf.platform', state.platform); } catch (e) { /* ignore */ }
@@ -2336,6 +2380,9 @@
     $('phase-pick').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-phase]');
       if (b && state.indexed) { jumpToPhase(b.dataset.phase, ev.shiftKey); }
+    });
+    $('btn-only-phase').addEventListener('click', function () {
+      if (state.indexed && state.jumpPhase) { showView(state.jumpPhase); }
     });
     $('mode-pick').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-mode]');
@@ -2488,10 +2535,12 @@
         case 'add-relations': addCheckedRelations(); break;
         case 'add-direction': addAllRelations([relationPage.direction]); break;
         case 'neighborhood':
-          if (state.neighborhoods[id]) { collapse(id, true); } else { addAllRelations(['in', 'out'], 'both'); }
-          break;
         case 'upstream':
-          if (state.neighborhoods[id]) { collapse(id, true); } else { addAllRelations(['in'], 'in'); }
+          // The pressed button closes what it opened; the other one switches over to its own direction.
+          var mode = target.dataset.act === 'upstream' ? 'in' : 'both';
+          var current = state.neighborhoods[id];
+          if (current) { collapse(id, true); }
+          if (current !== mode) { addAllRelations(mode === 'in' ? ['in'] : ['in', 'out'], mode); }
           break;
         case 'relations': showInspectorTab('relations'); break;
         case 'paths': showInspectorTab('paths'); break;
