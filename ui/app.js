@@ -724,11 +724,12 @@
     if (state.expanded[d.id]) { collapse(d.id); } else { expand(d.id); }
   }
 
-  // wanted: the user asked for the panel (細節, Enter, a search preview). It then follows the selection
-  // until closed. A plain click only selects, so the canvas does not jump.
+  // Once shown (細節, Enter, a search preview, an edge), the panel follows the selection until the user
+  // closes it (wanted = false). A plain click on a node never opens it, so the canvas does not jump.
   function setInspectorOpen(open, wanted) {
     if (wanted != null) { detailWanted = wanted; }
     var available = !!(detailNode || detailEdge);
+    if (open && available && wanted == null) { detailWanted = true; }
     $('detail').hidden = !open || !available;
     document.querySelector('.cf-workspace').classList.toggle('cf-detail-open', !$('detail').hidden);
     $('btn-right').disabled = !available;
@@ -926,18 +927,28 @@
     var id = detailNode.id, element = cy.getElementById(id);
     var tools = $('detail-actions'), focused = tools.contains(document.activeElement) && document.activeElement.dataset.act;
     var actions = '';
-    if (element.empty() || element.hasClass('cf-hidden-node')) {
+    // Two main actions: 展開下游 (same as a double-click) and 展開上游. Both toggle. The rest sits under 更多.
+    var onCanvas = element.nonempty() && !element.hasClass('cf-hidden-node'), more = '';
+    var opened = state.neighborhoods[id], related = detailNode.kind !== 'fv';
+    if (!onCanvas) {
       actions = detailButton('add', '加入畫布');
     } else {
       var busy = !!pendingExpand[id];
-      actions = detailButton('expand', busy ? '載入中…' : state.expanded[id] ? '收合分支' : '展開分支', busy ? ' disabled' : '') +
-        detailButton('pin', element.locked() ? '解除固定' : '固定位置') + detailButton('hide', '隱藏') +
+      actions = detailButton('expand', busy ? '載入中…' : state.expanded[id] ? '收合下游 ▾' : '展開下游 ▾',
+        ' aria-pressed="' + !!state.expanded[id] + '" title="和雙擊節點一樣"' + (busy ? ' disabled' : ''));
+    }
+    if (related) {
+      actions += detailButton('upstream', opened ? (opened === 'in' ? '收合上游 ▴' : '收合上下游') : activeBulk ? '載入中…' : '展開上游 ▴',
+        ' aria-pressed="' + !!opened + '" title="把直接呼叫、使用它的節點加到上方"' + (!opened && activeBulk ? ' disabled' : ''));
+      if (!opened) { more += detailButton('neighborhood', '展開一層上下游', activeBulk ? ' disabled' : ''); }
+    }
+    if (onCanvas) {
+      more += detailButton('pin', element.locked() ? '解除固定' : '固定位置') + detailButton('hide', '隱藏') +
         detailButton('keep-only', '只保留此節點', cy.elements().length === 1 ? ' disabled' : '');
     }
-    if (detailNode.kind !== 'fv') {
-      var opened = !!state.neighborhoods[id];
-      actions += detailButton('neighborhood', opened ? '收合一層上下游' : activeBulk ? '載入相鄰節點…' : '展開一層上下游',
-        ' aria-pressed="' + opened + '"' + (!opened && activeBulk ? ' disabled' : ''));
+    if (more) {
+      actions += '<details class="cf-menu"><summary class="tb-btn tb-btn--sm" aria-label="更多節點操作">更多 ▾</summary>' +
+        '<div class="cf-menu-popover">' + more + '</div></details>';
     }
     $('btn-center').disabled = element.empty() || element.hasClass('cf-hidden-node');
     tools.innerHTML = actions;
@@ -970,9 +981,8 @@
       html += '</dl></details>';
     }
     if (n.kind !== 'fv') {
-      html += '<div class="cf-section cf-relation-tools">' + detailButton('up', '查上游') +
-        detailButton('down', '查下游') + (state.bootPaths ? detailButton('paths', '追到開機階段') : '') +
-        detailButton('copy', '複製 ID') + '</div>';
+      html += '<div class="cf-section cf-relation-tools">' + detailButton('relations', '關係清單…') +
+        (state.bootPaths ? detailButton('paths', '追到開機階段') : '') + detailButton('copy', '複製 ID') + '</div>';
     }
     $('detail-content').innerHTML = html;
   }
@@ -1066,9 +1076,10 @@
   function renderRelations() {
     var page = relationPage;
     if (!page) { return; }
-    var html = '<div class="cf-relation-tools">' +
-      detailButton('up', '查上游', ' aria-pressed="' + (page.direction === 'in') + '"') +
-      detailButton('down', '查下游', ' aria-pressed="' + (page.direction === 'out') + '"') + '</div>';
+    var html = '<p class="tb-small tb-muted">勾選要加入畫布的項目。只是要展開，用上方的「展開下游／展開上游」比較快。</p>' +
+      '<div class="tb-seg cf-relation-dir" role="group" aria-label="方向">' +
+      '<button class="tb-seg__btn" data-act="up" type="button" aria-pressed="' + (page.direction === 'in') + '">上游（誰用到它）</button>' +
+      '<button class="tb-seg__btn" data-act="down" type="button" aria-pressed="' + (page.direction === 'out') + '">下游（它用到誰）</button></div>';
     var groups = new Map();
     page.rows.forEach(function (edge, i) {
       if (!groups.has(edge.kind)) { groups.set(edge.kind, new Map()); }
@@ -1143,7 +1154,7 @@
     anchor.removeClass('cf-hidden-node').select();
     state.preview = null;
     var owner = neighborhood ? NEIGHBOR_OWNER + node.id : undefined;
-    if (neighborhood) { state.neighborhoods[node.id] = true; }
+    if (neighborhood) { state.neighborhoods[node.id] = neighborhood === true ? 'both' : neighborhood; }
     var added = anchor;
     sides.forEach(function (side) {
       var fresh = [], inbound = side.direction === 'in';
@@ -1409,16 +1420,30 @@
       $('results').innerHTML = '<li class="tb-muted">搜尋中…</li>';
       api('/api/search', { platform: platform, q: q }).then(function (r) {
         if (revision !== searchRevision || platform !== state.platform) { return; }
-        $('results').innerHTML = r.results.map(function (n, i) {
-          return '<li><button type="button" data-i="' + i + '"><span class="cf-kind cf-k-' + esc(n.kind) + '">' +
-            esc(KIND_LABEL[n.kind] || n.kind) + '</span> ' + esc(n.name) + '<span class="cf-sub">' +
-            esc(n.string || [n.phase, n.module].filter(Boolean).join(' › ') || n.at || '') + '</span></button></li>';
-        }).join('') || '<li class="tb-muted">找不到</li>';
+        // Node hits first, then debug-string hits ("在 X 裡找到字串"), so a name listed twice is not confusing.
+        var seen = new Set(), nodes = [], strings = [];
+        r.results.forEach(function (n, i) {
+          if (n.string) { strings.push(i); }
+          else if (!seen.has(n.id)) { seen.add(n.id); nodes.push(i); }
+        });
+        function row(i) {
+          var n = r.results[i], where = [n.phase, n.module].filter(Boolean).join(' › ') || n.at || '';
+          var title = n.string ? '在 ' + esc(n.name) + ' 裡找到字串' : esc(n.name);
+          return '<li class="cf-hit"><button type="button" data-i="' + i + '" title="加入畫布並定位"><span class="cf-kind cf-k-' +
+            esc(n.kind) + '">' + esc(KIND_LABEL[n.kind] || n.kind) + '</span> ' + title + '<span class="cf-sub">' +
+            esc(n.string || where) + '</span>' + (n.string && where ? '<span class="cf-sub">' + esc(where) + '</span>' : '') +
+            '</button><button class="cf-hit-peek" type="button" data-peek="' + i + '" title="只預覽，不加入畫布" aria-label="只預覽 ' +
+            esc(n.name) + '">↗</button></li>';
+        }
+        var html = nodes.map(row).join('');
+        if (strings.length) {
+          html += '<li class="cf-hit-group">Debug 字串命中（' + strings.length + '）</li>' + strings.map(row).join('');
+        }
+        $('results').innerHTML = html || '<li class="tb-muted">找不到</li>';
         $('results').onclick = function (ev) {
-          var button = ev.target.closest('button[data-i]');
-          if (!button) { return; }
-          var hit = r.results[+button.dataset.i];
-          select(hit.id, hit);
+          var peek = ev.target.closest('button[data-peek]'), button = ev.target.closest('button[data-i]');
+          if (peek) { var seenHit = r.results[+peek.dataset.peek]; select(seenHit.id, seenHit, { open: true }); return; }
+          if (button) { addFromSearch(r.results[+button.dataset.i]); }
         };
       }).catch(function (err) {
         if (revision === searchRevision && platform === state.platform) {
@@ -1426,6 +1451,48 @@
         }
       });
     }, 250);
+  }
+
+  // A search hit goes straight onto the canvas, linked to whatever related nodes are already drawn.
+  function addFromSearch(hit) {
+    if (!state.indexed) { return; }
+    var element = cy.getElementById(hit.id), drawn = element.nonempty() && !element.hasClass('cf-hidden-node');
+    var node = Object.assign({}, hit);
+    delete node.string;
+    if (!drawn) { element = previewOnCanvas(node, false); }
+    state.preview = null;
+    select(hit.id);
+    updateButtons();
+    if (drawn) { revealNodes(element); return Promise.resolve(); }
+    return linkToCanvas(hit.id);
+  }
+
+  function linkToCanvas(id) {
+    var platform = state.platform, epoch = graphEpoch;
+    return api('/api/node', { platform: platform, node: id }).then(function (r) {
+      var element = cy.getElementById(id);
+      if (platform !== state.platform || epoch !== graphEpoch || element.empty()) { return; }
+      var linked = cy.collection(), first = null, side = 'out';
+      cy.batch(function () {
+        [['incoming', 'in'], ['outgoing', 'out']].forEach(function (pair) {
+          (r.node[pair[0]] || []).forEach(function (edge) {
+            var other = cy.getElementById(edge.node.id), inbound = pair[1] === 'in';
+            if (other.empty() || other.id() === id || other.hasClass('cf-hidden-node')) { return; }
+            addEdge({ src: inbound ? other.id() : id, dst: inbound ? id : other.id(), kind: edge.kind,
+              confidence: edge.confidence, at: edge.at, code: edge.code });
+            if (!first) { first = other; side = inbound ? 'out' : 'in'; }
+            linked = linked.union(other);
+          });
+        });
+      });
+      if (first && !element.locked()) { placeNear(first, [id], side); }
+      applyFilters();
+      refreshPath();
+      revealNodes(element.union(linked));
+      if (linked.length) { toast('已接上畫布上的 ' + linked.length + ' 個相關節點。'); }
+    }).catch(function (err) {
+      if (platform === state.platform) { showError(err); }
+    });
   }
 
   function download(name, href) {
@@ -1852,8 +1919,12 @@
         case 'add-relations': addCheckedRelations(); break;
         case 'add-direction': addAllRelations([relationPage.direction]); break;
         case 'neighborhood':
-          if (state.neighborhoods[id]) { collapse(id, true); } else { addAllRelations(['in', 'out'], true); }
+          if (state.neighborhoods[id]) { collapse(id, true); } else { addAllRelations(['in', 'out'], 'both'); }
           break;
+        case 'upstream':
+          if (state.neighborhoods[id]) { collapse(id, true); } else { addAllRelations(['in'], 'in'); }
+          break;
+        case 'relations': showInspectorTab('relations'); break;
         case 'paths': showInspectorTab('paths'); break;
         case 'search-paths': loadBootPaths($('path-phase').value, $('path-guess').checked); break;
         case 'add-path': addBootRoute(+target.dataset.route, target.dataset.membership === 'true'); break;

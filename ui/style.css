@@ -81,6 +81,13 @@ body.cf { margin: 0; height: 100vh; display: flex; flex-direction: column; backg
 .cf-results button { width: 100%; text-align: left; border: 1px solid transparent; background: none; color: inherit; padding: 6px 8px; border-radius: var(--tb-radius-sm); cursor: pointer; font: inherit; overflow-wrap: anywhere; }
 .cf-results button:hover, .cf-results button:focus-visible { border-color: var(--tb-border-strong); background: var(--tb-surface-2); }
 .cf-results .cf-sub { display: block; font-size: var(--tb-fs-xs); color: var(--tb-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cf-results .cf-hit { display: flex; align-items: stretch; gap: 2px; }
+.cf-results .cf-hit > button[data-i] { flex: 1; min-width: 0; }
+.cf-results .cf-hit-peek { flex: none; width: 28px !important; padding: 0 !important; text-align: center !important; color: var(--tb-muted) !important; opacity: .55; }
+.cf-results .cf-hit:hover .cf-hit-peek, .cf-results .cf-hit-peek:focus-visible { opacity: 1; }
+.cf-results .cf-hit-group { margin: var(--tb-space-2) 0 2px; padding: 0 8px; font-size: var(--tb-fs-xs); font-weight: 600; color: var(--tb-muted); }
+.cf-relation-dir { width: 100%; margin: var(--tb-space-2) 0; }
+.cf-relation-dir .tb-seg__btn { flex: 1; white-space: nowrap; }
 
 .cf-section { margin-top: var(--tb-space-4); }
 .cf-section__title { font-size: var(--tb-fs-xs); text-transform: uppercase; letter-spacing: .04em; color: var(--tb-muted); margin-bottom: var(--tb-space-1); }
