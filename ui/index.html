@@ -38,32 +38,42 @@
         <input id="q" class="tb-input" type="search" placeholder="函式、模組、Debug 字串…" autocomplete="off">
       </div>
       <ul id="results" class="cf-results" aria-live="polite"></ul>
-      <div id="filters" hidden>
-        <div class="cf-section">
-        <div class="cf-section__title">顯示的連線</div>
-        <div id="kind-filter" class="cf-checks"></div>
-        </div>
-        <div class="cf-section">
-        <div class="cf-section__title">信心</div>
-        <div id="conf-filter" class="cf-checks"></div>
-        </div>
-        <div class="cf-section cf-legend" id="legend"></div>
+      <div class="cf-side-filters" id="filters">
+        <section class="cf-section" aria-labelledby="kind-filter-label">
+          <h2 class="cf-section__title" id="kind-filter-label">顯示的連線</h2>
+          <div id="kind-filter" class="cf-checks"></div>
+        </section>
+        <section class="cf-section" aria-labelledby="conf-filter-label">
+          <h2 class="cf-section__title" id="conf-filter-label">信心</h2>
+          <div id="conf-filter" class="cf-checks"></div>
+        </section>
+        <section class="cf-section" aria-labelledby="legend-label">
+          <h2 class="cf-section__title" id="legend-label">圖例</h2>
+          <div class="cf-legend" id="legend"></div>
+        </section>
       </div>
     </aside>
+    <div class="cf-side-resizer" id="sidebar-resize" role="separator" tabindex="0" aria-orientation="vertical"
+      aria-controls="search-panel" aria-label="調整搜尋面板寬度" aria-valuemin="220" aria-valuemax="520" aria-valuenow="300"
+      title="拖曳或用左右方向鍵調整寬度"></div>
 
     <main class="cf-main">
       <div class="cf-toolbar">
         <button id="btn-left" class="tb-btn tb-btn--sm" type="button" aria-controls="search-panel" aria-expanded="true">搜尋</button>
-        <div id="phase-pick" class="tb-seg" role="group" aria-label="開機階段">
-          <button class="tb-seg__btn" type="button" data-phase="" aria-pressed="true">全部</button>
-          <button class="tb-seg__btn" type="button" data-phase="SEC" aria-pressed="false">SEC</button>
-          <button class="tb-seg__btn" type="button" data-phase="PEI" aria-pressed="false">PEI</button>
-          <button class="tb-seg__btn" type="button" data-phase="DXE" aria-pressed="false">DXE</button>
-          <button class="tb-seg__btn" type="button" data-phase="SMM" aria-pressed="false">SMM</button>
-          <button class="tb-seg__btn" type="button" data-phase="BDS" aria-pressed="false">BDS</button>
+        <div id="phase-pick" class="cf-phase-controls">
+          <div class="tb-seg" role="group" aria-label="開機階段">
+            <button class="tb-seg__btn" type="button" data-phase="" aria-pressed="true">全部</button>
+            <button class="tb-seg__btn" type="button" data-phase="SEC" aria-pressed="false">SEC</button>
+            <button class="tb-seg__btn" type="button" data-phase="PEI" aria-pressed="false">PEI</button>
+            <button class="tb-seg__btn" type="button" data-phase="DXE" aria-pressed="false">DXE</button>
+            <button class="tb-seg__btn" type="button" data-phase="BDS" aria-pressed="false">BDS</button>
+          </div>
+          <button class="tb-btn tb-btn--sm" type="button" data-phase="SMM" aria-pressed="false"
+            aria-label="SMM（系統管理模式）" title="系統管理模式的模組清單">SMM 模式</button>
         </div>
-        <button id="btn-filters" class="tb-btn tb-btn--sm" type="button" aria-controls="filters" aria-expanded="false">篩選</button>
+        <button id="btn-filters" class="tb-btn tb-btn--sm" type="button" aria-controls="filters" aria-expanded="true">篩選</button>
         <button id="btn-back" class="tb-btn tb-btn--sm" type="button" title="復原（Ctrl+Z）" disabled><i data-tb-icon="history"></i>復原</button>
+        <button id="btn-forward" class="tb-btn tb-btn--sm" type="button" title="重做（Ctrl+Shift+Z 或 Ctrl+Y）" disabled>重做</button>
         <div id="pointer-pick" class="tb-seg" role="group" aria-label="滑鼠模式">
           <button class="tb-seg__btn" type="button" data-pointer="pan" aria-pressed="true" title="拖曳空白處移動畫面">拖曳</button>
           <button class="tb-seg__btn" type="button" data-pointer="select" aria-pressed="false" title="拖曳空白處框選節點">框選</button>
@@ -97,6 +107,7 @@
       <div class="cf-workspace">
         <div id="graph" class="cf-graph" aria-label="流程圖"></div>
         <div id="empty" class="cf-empty tb-hidden"></div>
+        <div id="clear-hint" class="cf-empty" hidden>搜尋節點加入畫布，或選擇上方的開機階段。</div>
         <div id="selection-bar" class="cf-selection-bar" role="group" aria-label="批次節點操作" hidden>
           <span id="selection-count"></span>
           <button id="btn-pin-selection" class="tb-btn tb-btn--sm" type="button">固定</button>
@@ -109,6 +120,7 @@
           <button id="btn-center" class="tb-btn tb-btn--sm" type="button" disabled>定位</button>
           <button id="btn-fit" class="tb-btn tb-btn--sm" type="button">全圖</button>
           <button id="btn-relayout" class="tb-btn tb-btn--sm" type="button">重排</button>
+          <button id="btn-clear" class="tb-btn tb-btn--sm" type="button" aria-label="清空畫布" title="清空畫布 (可復原)" disabled>清空</button>
         </div>
         <aside class="cf-detail" id="detail" aria-label="節點或連線細節" hidden>
           <div class="cf-detail-header">

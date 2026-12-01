@@ -16,6 +16,8 @@ from code_flow.paths import ToolError, read_text
 
 PRUNE = {"OUTPUT", "DEBUG", "FV", "FFS", ".git", "Ffs"}
 PHASES = ["SEC", "PEI", "DXE", "SMM", "BDS"]
+BOOT_PHASES = ("SEC", "PEI", "DXE", "BDS")
+BOOT_PHASE_LINKS = tuple((f"phase:{a}", f"phase:{b}") for a, b in zip(BOOT_PHASES, BOOT_PHASES[1:]))
 PHASE_OF_TYPE = {
     "SEC": "SEC", "PEI_CORE": "PEI", "PEIM": "PEI",
     "DXE_CORE": "DXE", "DXE_DRIVER": "DXE", "DXE_RUNTIME_DRIVER": "DXE", "DXE_SAL_DRIVER": "DXE",

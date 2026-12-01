@@ -512,10 +512,10 @@ class Indexer:
         total, found = self.stats.get("macros.make_inc_dirs", 0), self.stats.get("macros.make_inc_found", 0)
         if total and found * 2 < total:
             self.warnings.append(f"Makefile INC 只找到 {found}/{total} 個資料夾，include 順序改用 DEC（檢查 repo 路徑或 PACKAGES_PATH）")
-        for name in ("SEC", "PEI", "DXE", "SMM", "BDS"):
+        for name in sources.PHASES:
             self.node(f"phase:{name}", "phase", name, phase=name)
-        for a, b in zip(sources.PHASES, sources.PHASES[1:]):
-            self.edge(f"phase:{a}", f"phase:{b}", "next", "exact")
+        for src, dst in sources.BOOT_PHASE_LINKS:
+            self.edge(src, dst, "next", "exact")
         for rec in self.modules.values():
             info = rec["info"]
             is_lib = bool(info["libraryClass"])

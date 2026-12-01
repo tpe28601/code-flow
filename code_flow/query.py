@@ -7,7 +7,7 @@ import re
 
 from code_flow import db, platforms
 from code_flow.paths import ToolError, read_text
-from code_flow.sources import PHASES
+from code_flow.sources import BOOT_PHASE_LINKS, BOOT_PHASES, PHASES
 
 FLOW_KINDS = ("calls", "calls_via_protocol", "registers", "entry", "notify", "smi_handler", "implemented_by",
               "fp_assign")
@@ -101,10 +101,20 @@ class Flow:
         col, other = ("src", "dst") if direction == "out" else ("dst", "src")
         kinds = tuple(kinds or ALL_KINDS)
         marks = ",".join("?" * len(kinds))
-        rows = self.conn.execute(
-            f"SELECT e.*, n.id nid FROM edges e JOIN nodes n ON n.id = e.{other} "
-            f"WHERE e.{col}=? AND e.kind IN ({marks}) ORDER BY e.kind, e.line, e.rowid LIMIT ? OFFSET ?",
-            (nid, *kinds, limit + 1, offset)).fetchall()
+        query = (f"SELECT e.*, n.id nid, e.rowid ordinal FROM edges e JOIN nodes n ON n.id=e.{other} "
+                 f"WHERE e.{col}=? AND e.kind IN ({marks})")
+        args = (nid, *kinds)
+        if nid.startswith("phase:") and "next" in kinds:
+            # Existing indexes can still have DXE -> SMM -> BDS. Read the primary order without rebuilding.
+            query += f" AND (e.kind != 'next' OR e.{other} NOT LIKE 'phase:%')"
+            current = 0 if direction == "out" else 1
+            link = next((pair for pair in BOOT_PHASE_LINKS if pair[current] == nid), None)
+            if link:
+                query += (" UNION ALL SELECT ?, ?, 'next', 'exact', NULL, NULL, NULL, n.id, 0 "
+                          "FROM nodes n WHERE n.id=?")
+                args += (*link, link[1 - current])
+        rows = self.conn.execute(query + " ORDER BY kind, line, ordinal LIMIT ? OFFSET ?",
+                                 (*args, limit + 1, offset)).fetchall()
         more = len(rows) > limit
         out = []
         for row in rows[:limit]:
@@ -242,7 +252,7 @@ class Flow:
         if phase and phase not in PHASES:
             raise ToolError("INVALID_ARGUMENTS", "找不到指定的開機階段。")
         start = self.lookup(ref)
-        goals = [phase] if phase else PHASES
+        goals = [phase] if phase else BOOT_PHASES
         result = {"node": self.brief(start), "paths": [], "membership": [], "truncated": False}
         if start["kind"] == "phase":
             if start["name"] in goals:

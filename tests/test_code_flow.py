@@ -1325,6 +1325,23 @@ class WebTests(Base):
         self.assertEqual((data["paths"], data["membership"]), ([], []))
         self.assertEqual(self.request("GET", f"{path}&phase=Unknown")[0], 400)
 
+    def test_primary_boot_order_skips_system_management_mode(self):
+        base = "/api/relations?platform=PlatformA&node=phase:"
+        for phase, direction, expected in [("DXE", "out", ["BDS"]), ("BDS", "in", ["DXE"]), ("SMM", "out", [])]:
+            with self.subTest(phase=phase, direction=direction):
+                status, data = self.request("GET", f"{base}{phase}&direction={direction}")
+                self.assertEqual(status, 200)
+                self.assertEqual([edge["node"]["name"] for edge in data["relations"] if edge["kind"] == "next"], expected)
+
+    def test_system_management_mode_remains_explicitly_queryable(self):
+        base = "/api/boot-paths?platform=PlatformA&node=phase:SMM"
+        status, data = self.request("GET", base)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["paths"], [])
+        status, data = self.request("GET", f"{base}&phase=SMM")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["paths"][0]["phase"], "SMM")
+
     def test_dispatch_groups_and_group_specific_pages(self):
         status, data = self.request("GET", "/api/dispatch?platform=PlatformA&node=phase:DXE")
         self.assertEqual(status, 200)
