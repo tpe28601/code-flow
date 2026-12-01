@@ -1,0 +1,230 @@
+"""Map the lines of a BIOS serial (DEBUG) log back to the code that printed them.
+
+Each string literal the indexer saw inside a function becomes a pattern: the literal text stays, the
+format specifiers (%a %r %x %d ...) become wildcards. A log line is matched against the patterns whose
+rarest word it contains, and the best match (most literal text) wins. When one format string exists in
+several functions, the module that is being loaded at that point of the log decides (`Loading driver
+X.efi`), then the boot phase, then a function name printed on the line (`%a` with __FUNCTION__).
+
+Also recognised:
+  Loading PEIM / driver ... X.efi   -> the module node (and the new "current module")
+  ASSERT [Module] path\\File.c(123): expr -> the function containing that line
+"""
+
+import os
+import re
+import threading
+from collections import defaultdict
+
+from code_flow import bootlog
+
+SPEC = re.compile(r"%%|%[-+ 0#,]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|L|h|I64)?([a-zA-Z])")
+WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+ESCAPES = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "'": "'", "\\": "\\", "0": ""}
+ASSERT_AT = re.compile(r"ASSERT\s*(?:\[([\w.-]+)\])?\s*([^\s()][^()]*?)\((\d+)\)\s*:?\s*(.*)")
+PHASE_HINT = (("DXE IPL Entry", "DXE"), ("Loading driver", "DXE"), ("Loading PEIM", "PEI"),
+              ("Loading SMM driver", "SMM"), ("Loading MM driver", "SMM"), ("[Bds]", "BDS"),
+              ("BdsEntry", "BDS"))
+MIN_LITERAL = 6          # literal characters a pattern needs before it may claim a line
+MAX_CANDIDATES = 5
+MAX_LINES = 300000
+
+_cache = {}
+_cache_lock = threading.Lock()
+
+
+def unescape(text):
+    return re.sub(r"\\(.)", lambda m: ESCAPES.get(m[1], m[1]), text)
+
+
+def to_pattern(text):
+    """Format string -> (regex source, literal character count, words) or None when too generic."""
+    text = unescape(text).strip()
+    parts, literal, words, pos = [], 0, [], 0
+    for match in SPEC.finditer(text):
+        chunk = text[pos:match.start()]
+        parts.append(literal_regex(chunk))
+        literal += len(re.sub(r"\s", "", chunk))
+        words += WORD.findall(chunk)
+        if match[0] == "%%":
+            parts.append("%")
+        else:
+            kind = (match[1] or "").lower()
+            parts.append(r"\s*-?\d+" if kind in "diu" else r"\s*(?:0x)?[0-9A-Fa-f]+" if kind in "xp" else r".*?")
+        pos = match.end()
+    chunk = text[pos:]
+    parts.append(literal_regex(chunk))
+    literal += len(re.sub(r"\s", "", chunk))
+    words += WORD.findall(chunk)
+    if literal < MIN_LITERAL or not words:
+        return None
+    # The longest whitespace-free piece of literal text: a cheap substring test before the regex.
+    pieces = [p for chunk in SPEC.split(text) if chunk for p in chunk.split()]
+    probe = max(pieces, key=len).lower() if pieces else ""
+    return "".join(parts), literal, [w.lower() for w in words], probe
+
+
+def literal_regex(chunk):
+    out = []
+    for piece in re.split(r"(\s+)", chunk):
+        if not piece:
+            continue
+        out.append(r"\s*" if piece.isspace() else re.escape(piece))
+    return "".join(out)
+
+
+class Matcher:
+    """Everything needed to map log lines, built once per flow.db (about a second on a large platform)."""
+
+    def __init__(self, conn):
+        self.formats = {}        # pattern source -> {"literal", "sites": [(node, file, line, module, phase, name)]}
+        self.index = defaultdict(list)
+        self.compiled = {}
+        self.modules = defaultdict(list)   # name / output / guid (lower) -> module ids (PEI and DXE copies)
+        self.module_phase = {}
+        self.functions = defaultdict(list)   # basename (lower) -> [(file, start, end, id)]
+        for row in conn.execute("SELECT id, name, phase, attrs FROM nodes WHERE kind = 'module'"):
+            self.module_phase[row[0]] = row[2] or ""
+            keys = [row[1]]
+            attrs = row[3] or ""
+            for key in re.findall(r'"(?:output|guid)": "([^"]+)"', attrs):
+                keys.append(key.rsplit(".", 1)[0] if key.lower().endswith(".efi") else key)
+            for key in keys:
+                if row[0] not in self.modules[key.lower()]:
+                    self.modules[key.lower()].append(row[0])
+        rows = conn.execute(
+            "SELECT s.text, s.node, s.file, s.line, n.module, n.phase, n.name FROM strings s "
+            "JOIN nodes n ON n.id = s.node WHERE n.kind = 'function'").fetchall()
+        freq = defaultdict(int)
+        for row in rows:
+            built = to_pattern(row[0])
+            if not built:
+                continue
+            source, literal, words, probe = built
+            entry = self.formats.get(source)
+            if entry is None:
+                entry = self.formats[source] = {"literal": literal, "words": words, "probe": probe, "sites": []}
+                for word in set(words):
+                    freq[word] += 1
+            entry["sites"].append((row[1], row[2], row[3], row[4] or "", row[5] or "", row[6]))
+        for source, entry in self.formats.items():
+            key = min(set(entry.pop("words")), key=lambda w: (freq[w], -len(w)))
+            self.index[key].append(source)
+        for row in conn.execute("SELECT id, file, line_start, line_end FROM nodes WHERE kind = 'function' "
+                                "AND file != '' AND line_start IS NOT NULL"):
+            base = os.path.basename(row[1].replace("\\", "/")).lower()
+            self.functions[base].append((row[1].replace("\\", "/").lower(), row[2], row[3] or row[2], row[0]))
+
+    def regex(self, source):
+        found = self.compiled.get(source)
+        if found is None:
+            found = self.compiled[source] = re.compile(source, re.I)
+        return found
+
+    def module_for(self, key, phase="", seen=()):
+        key = key.lower()
+        found = self.modules.get(key) or self.modules.get(key.rsplit(".", 1)[0]) or []
+        if len(found) > 1:
+            # Same image name in two phases (a PEIM and a DXE driver): the load line says which one.
+            fitting = [m for m in found if self.module_phase.get(m) == phase] or found
+            fresh = [m for m in fitting if m not in seen]
+            return (fresh or fitting)[0]
+        return found[0] if found else None
+
+    def assert_site(self, path, line):
+        path = path.strip().replace("\\", "/").lower()
+        best, best_len = None, -1
+        for file, start, end, fid in self.functions.get(os.path.basename(path), ()):
+            if start <= line <= end:
+                common = 0
+                for a, b in zip(reversed(file), reversed(path)):
+                    if a != b:
+                        break
+                    common += 1
+                if common > best_len:
+                    best, best_len = fid, common
+        return best
+
+    def match_line(self, text, module, phase):
+        words = set(w.lower() for w in WORD.findall(text))
+        lower, found = text.lower(), {}
+        for word in words:
+            for source in self.index.get(word, ()):
+                if source in found or self.formats[source]["probe"] not in lower:
+                    continue
+                if self.regex(source).search(text):
+                    found[source] = self.formats[source]["literal"]
+        if not found:
+            return None
+        # Keep the formats that explain at least half as much text as the best one: a shorter format printed
+        # by the module that is running beats a longer one from somewhere else.
+        best = max(found.values())
+        sites = [(literal, site) for source, literal in found.items() if literal * 2 >= best
+                 for site in self.formats[source]["sites"]]
+
+        def rank(item):
+            literal, (node, _, _, mod, ph, name) = item
+            return (0 if module and mod == module else 1, 0 if name.lower() in words else 1, -literal,
+                    0 if phase and ph == phase else 1, node)
+        sites.sort(key=rank)
+        top = rank(sites[0])[:4]
+        tied = [site for item, site in ((i, i[1]) for i in sites) if rank(item)[:4] == top]
+        return sites[0][1], tied, [site for _, site in sites]
+
+
+def matcher_for(conn, db_file):
+    try:
+        stamp = os.stat(db_file).st_mtime_ns
+    except OSError:
+        stamp = 0
+    key = (str(db_file), stamp)
+    with _cache_lock:
+        found = _cache.get(key)
+        if found is None:
+            found = Matcher(conn)
+            _cache.clear()      # one platform at a time keeps memory bounded
+            _cache[key] = found
+        return found
+
+
+def map_lines(matcher, lines):
+    """-> list of dicts for the lines that point somewhere, plus the module context they ran in."""
+    out, module, phase, seen = [], "", "", set()
+    for number, raw in enumerate(lines[:MAX_LINES], 1):
+        text = raw.rstrip("\r\n")
+        if not text.strip():
+            continue
+        for hint, value in PHASE_HINT:
+            if hint in text:
+                phase = value
+                break
+        load = bootlog.NAME.search(text) or bootlog.GUID.search(text)
+        if load:
+            word = load[1].lower()
+            mid = matcher.module_for(load[2], "PEI" if word == "peim" else "SMM" if "mm" in word else "DXE", seen)
+            if mid:
+                seen.add(mid)
+                module = mid
+                phase = matcher.module_phase.get(mid) or phase
+                out.append({"n": number, "kind": "load", "id": mid, "module": mid})
+                continue
+        found = ASSERT_AT.search(text)
+        if found and "ASSERT" in text:
+            fid = matcher.assert_site(found[2], int(found[3]))
+            if fid:
+                out.append({"n": number, "kind": "assert", "id": fid, "module": module,
+                            "line": int(found[3]), "expr": found[4].strip()[:200]})
+                continue
+        hit = matcher.match_line(text, module, phase)
+        if hit:
+            site, tied, ranked = hit
+            item = {"n": number, "kind": "string", "id": site[0], "module": module, "line": site[2]}
+            if len(ranked) > 1:
+                # sure = the first choice is the only one that fits the running module equally well
+                item["sure"] = len(tied) == 1 and (not module or site[3] == module)
+                item["candidates"] = [{"id": s[0], "line": s[2]} for s in ranked[1:MAX_CANDIDATES + 1]]
+                item["more"] = max(0, len(ranked) - 1 - MAX_CANDIDATES)
+            else:
+                item["sure"] = True
+            out.append(item)
+    return out

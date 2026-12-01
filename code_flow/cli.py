@@ -10,7 +10,7 @@ if not __package__:
 
 from code_flow import bootlog, platforms
 from code_flow.indexer import Indexer
-from code_flow.paths import ROOT, TOOL_ID, ToolError, data_dir, read_json
+from code_flow.paths import ROOT, TOOL_ID, ToolError, data_dir, read_json, read_text
 
 QUERY_TOOLS = ("find_entry", "resolve_module", "get_node", "callers", "callees", "protocol_flow", "trace",
                "boot_position", "read_code", "index_stats", "children", "search")
@@ -49,6 +49,10 @@ def parser():
     log = commands.add_parser("import-bootlog", parents=[common], help="Use a DEBUG boot log as dispatch order")
     log.add_argument("--platform", required=True)
     log.add_argument("file", type=Path)
+    maplog = commands.add_parser("map-log", parents=[common],
+                                 help="Show which function printed each line of a DEBUG boot log")
+    maplog.add_argument("--platform", required=True)
+    maplog.add_argument("file", type=Path)
     query = commands.add_parser("query", parents=[common], help="Run a query (same as the MCP tools)")
     query.add_argument("tool", choices=QUERY_TOOLS)
     query.add_argument("--platform", required=True)
@@ -124,6 +128,13 @@ def execute(args):
         return Indexer(record, platforms.db_path(data, args.platform), progress).run()
     if command == "import-bootlog":
         return bootlog.import_log(data, args.platform, args.file)
+    if command == "map-log":
+        from code_flow.query import Flow
+        flow = Flow(data, args.platform)
+        try:
+            return flow.map_log(read_text(args.file))
+        finally:
+            flow.close()
     if command == "query":
         return run_query(data, args.platform, args.tool, parse_pairs(args.args))
     if command == "stats":

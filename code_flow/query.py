@@ -38,7 +38,8 @@ class Flow:
     def __init__(self, data, platform):
         self.platform = platforms.get(data, platform)
         self.repo = Path(self.platform["repo"])
-        self.conn = db.open_ro(platforms.db_path(data, platform))
+        self.db_file = platforms.db_path(data, platform)
+        self.conn = db.open_ro(self.db_file)
         self._names = {}
 
     def close(self):
@@ -495,6 +496,37 @@ class Flow:
                     (f"%{q}%", limit - len(out))):
                 out.append({**self.brief(self.get_row(r["node"])), "string": f"L{r['line']}: {r['text']}"})
         return out
+
+    def map_log(self, text, limit=None):
+        """Which function printed each line of a DEBUG serial log (see logmap.py)."""
+        from code_flow import logmap
+        if not isinstance(text, str) or not text.strip():
+            raise ToolError("INVALID_ARGUMENTS", "需要 log 內容。")
+        lines = text.splitlines()
+        matcher = logmap.matcher_for(self.conn, self.db_file)
+        mapped = logmap.map_lines(matcher, lines)
+        if limit:
+            mapped = mapped[:limit]
+        ids = {item["id"] for item in mapped}
+        for item in mapped:
+            ids.update(c["id"] for c in item.get("candidates", ()))
+        nodes = {}
+        for nid in ids:
+            row = self.conn.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
+            if row:
+                nodes[nid] = self.brief(row)
+        for item in mapped:
+            node = nodes.get(item["id"], {"id": item["id"]})
+            item["node"] = node
+            if item.get("line") and node.get("at"):
+                item["at"] = node["at"].rsplit(":", 1)[0] + f":{item['line']}"
+            for cand in item.get("candidates", ()):
+                cand.update(nodes.get(cand["id"], {}))
+        counts = {}
+        for item in mapped:
+            counts[item["kind"]] = counts.get(item["kind"], 0) + 1
+        return {"total": len(lines), "matched": len(mapped), "counts": counts,
+                "truncated": len(lines) > logmap.MAX_LINES, "lines": mapped}
 
     def stats(self):
         meta = {r["key"]: json.loads(r["value"]) if r["key"] != "fts" else r["value"]

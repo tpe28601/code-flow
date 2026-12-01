@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.2] - 2026-12-02
+
+Log 播放器第一步：把 DEBUG 開機 log 的每一行對回印出它的程式碼（索引格式不變，不用重建）。
+
+### Added
+- `code_flow/logmap.py`：索引裡的字串常值轉成比對規則（固定文字照比，`%a %r %x %d` 等格式換成萬用字元），log 每一行找出是哪個函式、哪一行印的。同一段文字出現在好幾個地方時，依序看當時正在載入的模組（`Loading driver X.efi`）、行裡出現的函式名稱（`%a` 印 `__FUNCTION__`）、比對到的文字長度和開機階段來判斷，其他可能列在 `candidates`，`sure` 表示是否唯一。
+- 也認得 `Loading PEIM／driver … X.efi`（對到模組，並當成之後各行的「目前模組」）和 `ASSERT [Module] path\File.c(123): …`（對到包含那一行的函式）。
+- `POST /api/logmap`（`{platform, text}`）、CLI `map-log --platform X log.txt`、MCP 工具 `map_log`（agent 可以貼 log 片段查是哪裡印的）。
+- 網頁 API 的請求上限從 1 MB 提高到 24 MB，整份開機 log 可以一次送。
+
+### 實測（以約 850 模組、4.4 萬函式的平台產生的模擬 log）
+- 1,941 行印出訊息：94.8% 第一個答案就對，99.2% 正解在前 6 個候選裡；857 行模組載入全部對到。
+- 約 5.6 萬行的 log 約 6 秒（第一次載入比對表另需約 1 秒）。
+
 ## [0.3.1] - 2026-12-01
 
 ### Fixed

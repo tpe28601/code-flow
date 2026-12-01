@@ -23,7 +23,7 @@ from code_flow.indexer import Indexer
 from code_flow.paths import ROOT, ToolError, data_dir, read_json
 from code_flow.query import Flow
 
-MAX_BODY = 1024 * 1024
+MAX_BODY = 24 * 1024 * 1024   # a full DEBUG boot log can be several MB
 CHILD_CAP = 2000  # most children one expand may return when the page asks for "no limit"
 # Cytoscape 3.30.2 injects one fixed <style> element for its container; allow exactly that one by hash.
 CYTOSCAPE_STYLE = "'sha256-pgvDUBa4IjFA2yuSJ2cqcyxmNYJMborsd0ORcRv9vw8='"
@@ -117,13 +117,13 @@ class Api:
             return 200, {"ok": True, "job": self.job.start(body.get("platform"))}
         if method == "GET" and path == "/api/job":
             return 200, {"ok": True, "job": self.job.state}
-        flow = self.flow(q.get("platform"))
+        flow = self.flow(q.get("platform") or (body or {}).get("platform"))
         try:
-            return self.flow_route(flow, method, path, q)
+            return self.flow_route(flow, method, path, q, body or {})
         finally:
             flow.close()
 
-    def flow_route(self, flow, method, path, q):
+    def flow_route(self, flow, method, path, q, body):
         if method == "GET" and path == "/api/children":
             offset = int(q.get("offset") or 0)
             # limit 0 means "no limit"; still capped so one click can't freeze the browser.
@@ -148,6 +148,8 @@ class Api:
                                                       int(q["end"]) if q.get("end") else None)}
         if method == "GET" and path == "/api/trace":
             return 200, {"ok": True, **flow.trace(q.get("from", ""), q.get("to", ""))}
+        if method == "POST" and path == "/api/logmap":
+            return 200, {"ok": True, **flow.map_log(body.get("text"))}
         if method == "GET" and path == "/api/stats":
             return 200, {"ok": True, "stats": flow.stats()}
         raise HttpError(404, "NOT_FOUND", "沒有這個 API。")
@@ -225,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(400, "INVALID_BODY_LENGTH", "需要有效的 Content-Length。")
         if size > MAX_BODY:
             self.close_connection = True
-            raise HttpError(413, "PAYLOAD_TOO_LARGE", "請求內容上限為 1 MB。")
+            raise HttpError(413, "PAYLOAD_TOO_LARGE", "請求內容上限為 24 MB。")
         try:
             value = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError) as exc:

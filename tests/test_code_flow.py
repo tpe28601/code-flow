@@ -1222,6 +1222,8 @@ class McpTests(Base):
         out = call("tools/call", {"name": "callers", "arguments": {"node": "InitializeCpu"}})
         self.assertNotIn("isError", out)
         self.assertIn("TimerDriverInitialize", out["content"][0]["text"])
+        mapped = call("tools/call", {"name": "map_log", "arguments": {"log": "CpuDxe ReadyToBoot callback\n"}})
+        self.assertIn("OnReadyToBoot", mapped["content"][0]["text"])
         bad = call("tools/call", {"name": "callers", "arguments": {"node": "NoSuchFunction"}})
         self.assertTrue(bad["isError"])
 
@@ -1288,6 +1290,25 @@ class WebTests(Base):
                          [("Manager->Allocate", "member_type_mismatch")])
         status, data = self.request("GET", "/api/node?platform=PlatformA&node=IdleCpu")
         self.assertEqual(data["node"]["unresolved"], [])
+
+    def test_logmap_points_each_line_at_its_code(self):
+        log = ("Loading PEIM at 0x00FF000000 EntryPoint=0x00FF001000 PlatPei.efi\r\n"
+               "PlatPei end of PEI\r\n"
+               "Loading driver at 0x7E000000 EntryPoint=0x7E001000 CpuDxe.efi\n"
+               "unrelated noise line\n"
+               "[12.5] CPU arch InitializeCpu type 3\n"
+               "ASSERT [CpuDxe] d:\\work\\PlatformA\\CpuDxe\\CpuMemory.c(37): Manager != NULL\n")
+        body = json.dumps({"platform": "PlatformA", "text": log}).encode()
+        status, data = self.request("POST", "/api/logmap", body=body,
+                                    headers={"Content-Type": "application/json", "X-Toolbox-Request": "1"})
+        self.assertEqual(status, 200)
+        got = {item["n"]: (item["kind"], item["node"]["name"]) for item in data["lines"]}
+        self.assertEqual(got, {1: ("load", "PlatPei"), 2: ("string", "PlatEndOfPeiCallback"),
+                               3: ("load", "CpuDxe"), 5: ("string", "InitializeCpu"),
+                               6: ("assert", "UseMemoryManager")})
+        cpu = next(item for item in data["lines"] if item["n"] == 5)
+        self.assertEqual((cpu["at"], cpu["sure"]), ("PlatformA/CpuDxe/CpuDxe.c:23", True))
+        self.assertEqual((data["total"], data["matched"]), (6, 5))
 
     def test_children_pages_cross_relationship_groups_without_skipping(self):
         node = self.flow.lookup("gEfiCpuArchProtocolGuid")["id"]

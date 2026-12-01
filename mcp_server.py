@@ -65,6 +65,14 @@ TOOLS = {
                       "build set can be read.",
                       {"node": TEXT, "file": TEXT, "start": integer(1, 10**7), "end": integer(1, 10**7)}),
     "index_stats": tool("Counts of nodes/edges, unresolved items and warnings of the last index run."),
+    "map_log": tool(
+        "Paste lines of a BIOS DEBUG/serial log -> which function (file:line) printed each line, which module was "
+        "loading (`Loading driver X.efi`) and where ASSERTs point. Use it to find where a failing boot stopped: "
+        "map the last lines before the hang/ASSERT, then use callees/trace/read_code from that function. "
+        "sure=false means the same text exists in several places; candidates lists the others.",
+        {"log": {"type": "string", "minLength": 1, "maxLength": 200000,
+                 "description": "Log text, several lines (the last ~50-200 lines before the problem work best)"},
+         "limit": integer(1, 500)}, ["log"]),
 }
 
 
@@ -184,6 +192,11 @@ class Server:
             return flow.read_code(args.get("node"), args.get("file"), args.get("start"), args.get("end"))
         if name == "index_stats":
             return flow.stats()
+        if name == "map_log":
+            result = flow.map_log(args["log"], args.get("limit", 200))
+            for item in result["lines"]:
+                item.pop("id", None)
+            return result
         raise ToolError("UNKNOWN_TOOL", name)
 
 
