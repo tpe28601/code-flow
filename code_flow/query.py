@@ -496,6 +496,13 @@ class Flow:
         unresolved = {r["reason"]: r["c"] for r in self.conn.execute(
             "SELECT reason, COUNT(*) c FROM unresolved GROUP BY reason")}
         sample = [dict(r) for r in self.conn.execute("SELECT * FROM unresolved LIMIT 20")]
+        # Size of each boot phase, for the overview (modules and functions built into that phase).
+        phases = {}
+        for r in self.conn.execute(
+                "SELECT phase, kind, COUNT(*) c FROM nodes WHERE kind IN ('module', 'function') "
+                "AND COALESCE(phase, '') != '' GROUP BY phase, kind"):
+            entry = phases.setdefault(r["phase"], {"modules": 0, "functions": 0})
+            entry["modules" if r["kind"] == "module" else "functions"] = r["c"]
         return {"platform": self.platform["name"], "createdAt": meta.get("createdAt"), "gitHead": meta.get("gitHead"),
-                "seconds": meta.get("seconds"), "nodes": counts, "edges": edges, "unresolved": unresolved,
+                "seconds": meta.get("seconds"), "nodes": counts, "edges": edges, "phases": phases, "unresolved": unresolved,
                 "unresolvedSample": sample, "warnings": meta.get("warnings", [])[:20]}

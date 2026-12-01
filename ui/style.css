@@ -91,7 +91,25 @@ body.cf { margin: 0; height: 100vh; display: flex; flex-direction: column; backg
 
 .cf-section { margin-top: var(--tb-space-4); }
 .cf-section__title { font-size: var(--tb-fs-xs); text-transform: uppercase; letter-spacing: .04em; color: var(--tb-muted); margin-bottom: var(--tb-space-1); }
-.cf-side-filters { flex: none; max-height: 65%; overflow: auto; margin-top: var(--tb-space-2); padding-top: var(--tb-space-2); border-top: 1px solid var(--tb-border); }
+.cf-side-filters { flex: none; max-height: 65%; overflow: auto; margin-top: auto; padding-top: var(--tb-space-2); border-top: 1px solid var(--tb-border); }
+.cf-filter-summary { cursor: pointer; font-weight: 600; font-size: var(--tb-fs-sm); padding: 2px 0; user-select: none; }
+.cf-filter-summary .cf-filter-on { color: var(--tb-accent); font-weight: 600; }
+.cf-side-filters[open] .cf-filter-summary { margin-bottom: var(--tb-space-2); }
+.cf-presets { width: 100%; margin-bottom: var(--tb-space-3); }
+.cf-presets .tb-seg__btn { flex: 1; white-space: nowrap; padding-inline: 4px; }
+/* 工具列分組：導覽｜編輯｜檢視 */
+.cf-tool-group { display: flex; gap: var(--tb-space-2); align-items: center; flex-wrap: wrap; }
+.cf-tool-group + .cf-tool-group { padding-left: var(--tb-space-2); border-left: 1px solid var(--tb-border); }
+.cf-toolbar > .tb-spacer + .cf-tool-group { border-left: 0; padding-left: 0; }
+/* 圖例浮層：畫布右上角，細節面板打開時跟著讓位 */
+.cf-legend-pop { position: absolute; z-index: 2; top: 12px; right: 12px; }
+.cf-workspace.cf-detail-open .cf-legend-pop { right: calc(var(--cf-detail-w) + 12px); }
+.cf-legend-pop > summary { list-style: none; opacity: .85; }
+.cf-legend-pop > summary::-webkit-details-marker { display: none; }
+.cf-legend-pop[open] > summary, .cf-legend-pop > summary:hover { opacity: 1; }
+.cf-legend-pop .cf-legend { position: absolute; top: calc(100% + 5px); right: 0; width: 250px; padding: 8px; border: 1px solid var(--tb-border); border-radius: var(--tb-radius); background: var(--tb-surface); box-shadow: 0 6px 24px #0002; }
+.cf-viewport-tools { opacity: .88; }
+.cf-viewport-tools:hover, .cf-viewport-tools:focus-within { opacity: 1; }
 .cf-side-filters .cf-section { margin: 0; }
 .cf-side-filters .cf-section + .cf-section { margin-top: var(--tb-space-3); }
 .cf-side-filters .cf-section__title { margin: 0 0 var(--tb-space-1); font-weight: 600; }
@@ -158,6 +176,7 @@ body.cf-no-left .cf-body, body.cf-max .cf-body { grid-template-columns: minmax(0
   .cf-toolbar { gap: 4px; padding: 5px 6px; }
   .cf-detail { inset: auto 0 0; width: 100%; max-height: 55%; border-left: 0; border-top: 1px solid var(--tb-border); }
   .cf-workspace.cf-detail-open .cf-graph { right: 0; }
+  .cf-workspace.cf-detail-open .cf-legend-pop { right: 12px; }
 }
 
 .cf-k-phase { background: var(--cf-phase); }

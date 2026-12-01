@@ -1274,6 +1274,13 @@ class WebTests(Base):
         status, data = self.request("GET", "/api/children?platform=PlatformA&node=phase:DXE&limit=0")  # no limit
         self.assertEqual((len(data["nodes"]), data["more"]), (2, False))
 
+    def test_stats_reports_phase_sizes_for_overview(self):
+        status, data = self.request("GET", "/api/stats?platform=PlatformA")
+        self.assertEqual(status, 200)
+        phases = data["stats"]["phases"]
+        self.assertEqual((phases["DXE"]["modules"], phases["PEI"]["modules"]), (2, 1))
+        self.assertGreater(phases["DXE"]["functions"], 0)
+
     def test_children_pages_cross_relationship_groups_without_skipping(self):
         node = self.flow.lookup("gEfiCpuArchProtocolGuid")["id"]
         path = f"/api/children?platform=PlatformA&node={node}"

@@ -10,7 +10,13 @@
     contains: '包含', dispatch: '派送', next: '下一階段', entry: '進入點', calls: '呼叫', calls_via_protocol: '經 Protocol 呼叫',
     registers: '註冊 callback', notify: '通知', smi_handler: 'SMI handler', implemented_by: '實作',
     fp_assign: '函式指標', installs: '安裝', locates: '取得', depends_on: 'DEPEX', reads_pcd: '讀 PCD',
-    writes_pcd: '寫 PCD', uses_table: '用到資料表', table_fn: '表內函式'
+    writes_pcd: '寫 PCD', uses_table: '用到資料表', table_fn: '表內函式', parallel: '平行／獨立'
+  };
+  // Quick edge filters: a few common combinations instead of ticking 14 boxes.
+  var FILTER_PRESETS = {
+    all: null,
+    calls: ['calls', 'calls_via_protocol'],
+    protocol: ['calls_via_protocol', 'installs', 'locates', 'implemented_by', 'notify', 'registers', 'depends_on', 'smi_handler']
   };
   var FILTER_KINDS = ['calls', 'calls_via_protocol', 'registers', 'notify', 'smi_handler', 'implemented_by',
     'fp_assign', 'installs', 'locates', 'depends_on', 'reads_pcd', 'writes_pcd', 'uses_table', 'table_fn'];
@@ -20,7 +26,7 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var state = { platform: '', expandedBy: {}, expanded: {}, neighborhoods: {}, hiddenKinds: {}, hiddenConf: {}, path: [], keepPath: false,
-    phase: '', span: {}, selected: '', preview: null, indexed: false, graphQueries: false, bootPaths: false, pageSize: 10, mode: 'tree' };
+    phase: '', span: {}, phaseStats: {}, selected: '', preview: null, indexed: false, graphQueries: false, bootPaths: false, pageSize: 10, mode: 'tree' };
   var history = [], redoHistory = [], HISTORY_MAX = 40;
   var cy = null, graphEpoch = 0, pendingExpand = Object.create(null);
   var detailNode = null, detailEdge = null, detailTab = 'summary', detailRevision = 0, detailWanted = false;
@@ -82,6 +88,8 @@
     style.push({ selector: 'node.cf-start', style: { 'border-width': 4, 'border-color': mark } });
     style.push({ selector: 'node.cf-first, node.cf-last', style: { 'border-width': 4, 'border-color': mark } });
     style.push({ selector: 'edge[kind = "next"]', style: { 'width': 2.2 } });
+    style.push({ selector: 'node#phase\\:SMM', style: { 'border-style': 'dashed', 'border-width': 3, 'border-color': mark } });
+    style.push({ selector: 'edge[kind = "parallel"]', style: { 'line-style': 'dashed', 'target-arrow-shape': 'none' } });
     if (state.mode === 'graph') {
       // 散開: filled circles with the name underneath, straight-ish lines, like a property-graph browser.
       style.push({ selector: 'node', style: { 'shape': 'ellipse', 'width': 34, 'height': 34, 'padding': 0,
@@ -112,7 +120,11 @@
   // ▸ / ▾ tell at a glance whether a node's children are on the graph.
   function label(n, badge) {
     if (n.kind === 'mark' || n.kind === 'more') { return n.name; }
-    if (n.kind === 'phase' && n.name === 'SMM') { return (n.expanded ? '▾ ' : '▸ ') + 'SMM 模式'; }
+    if (n.kind === 'phase') {
+      var size = state.phaseStats[n.name];
+      return (n.expanded ? '▾ ' : '▸ ') + (n.name === 'SMM' ? 'SMM 模式（獨立）' : n.name) +
+        (size ? '\n' + size.modules + ' 模組 · ' + size.functions + ' 函式' : '');
+    }
     badge = badge || n.badge;
     if (n.kind === 'fv') { return (n.expanded ? '▾ ' : '▸ ') + n.name + '\n' + n.count + ' 個模組'; }
     var sub = n.kind === 'function' && n.module ? '\n' + n.module : (n.kind === 'module' && n.seq ? '\n#' + n.seq + (n.fv ? ' · ' + n.fv : '') : '');
@@ -442,10 +454,8 @@
     pref('cf.phase', state.phase);
     resetGraph();
     if (!state.phase) {
-      BOOT_PHASES.forEach(function (p) { addNode({ id: 'phase:' + p, kind: 'phase', name: p }); });
-      for (var i = 0; i < BOOT_PHASES.length - 1; i++) {
-        addEdge({ src: 'phase:' + BOOT_PHASES[i], dst: 'phase:' + BOOT_PHASES[i + 1], kind: 'next', confidence: 'exact' });
-      }
+      overviewPhases().forEach(function (p) { addNode({ id: 'phase:' + p, kind: 'phase', name: p }); });
+      linkPhases();
       layout();
       applyFilters();
       updateButtons();
@@ -475,7 +485,7 @@
     }
     if (!phase) {
       var added = [];
-      BOOT_PHASES.forEach(function (p) {
+      overviewPhases().forEach(function (p) {
         if (cy.getElementById('phase:' + p).empty()) { added.push('phase:' + p); addNode({ id: 'phase:' + p, kind: 'phase', name: p }); }
       });
       linkPhases();
@@ -503,14 +513,20 @@
     return expand(id, 0, true);
   }
 
-  // Connects boot phases that are both on the canvas (SEC → PEI → DXE → BDS).
+  // The overview: the boot line, plus SMM (dashed, beside DXE) when the platform builds SMM modules.
+  function overviewPhases() {
+    var smm = state.phaseStats.SMM;
+    return smm && smm.modules ? BOOT_PHASES.concat('SMM') : BOOT_PHASES;
+  }
+
+  // Connects boot phases that are both on the canvas (SEC → PEI → DXE → BDS, and DXE ┄ SMM).
   function linkPhases() {
+    function both(a, b) { return cy.getElementById(a).nonempty() && cy.getElementById(b).nonempty(); }
     for (var i = 0; i < BOOT_PHASES.length - 1; i++) {
       var a = 'phase:' + BOOT_PHASES[i], b = 'phase:' + BOOT_PHASES[i + 1];
-      if (cy.getElementById(a).nonempty() && cy.getElementById(b).nonempty()) {
-        addEdge({ src: a, dst: b, kind: 'next', confidence: 'exact' });
-      }
+      if (both(a, b)) { addEdge({ src: a, dst: b, kind: 'next', confidence: 'exact' }); }
     }
+    if (both('phase:DXE', 'phase:SMM')) { addEdge({ src: 'phase:DXE', dst: 'phase:SMM', kind: 'parallel', confidence: 'exact' }); }
   }
 
   // Marks where the picked phase starts (its node) and ends (a marker after the last dispatched module).
@@ -792,7 +808,7 @@
       var node = list[i];
       if (node.data('kind') === 'phase') { endpoint = node.id(); break; }
       var incoming = node.incomers('edge').filter(function (edge) {
-        return edge.visible() && edge.data('kind') !== 'next' && edge.source().id() !== node.id();
+        return edge.visible() && edge.data('kind') !== 'next' && edge.data('kind') !== 'parallel' && edge.source().id() !== node.id();
       });
       if (i && !incoming.length && !endpoint) { endpoint = node.id(); }
       incoming.forEach(function (edge) {
@@ -845,7 +861,7 @@
 
   function renderCrumbs() {
     var el = $('crumbs');
-    if (!state.path.length) { el.textContent = '單擊看細節，雙擊展開或收合。'; return; }
+    if (!state.path.length) { el.textContent = '單擊選取，Enter 看細節，雙擊展開下游。'; return; }
     var directed = state.path.slice(1).every(function (id, i) {
       return cy.getElementById(state.path[i]).edgesTo(cy.getElementById(id)).filter(':visible').nonempty();
     });
@@ -1382,6 +1398,34 @@
     });
   }
 
+  function filterChanged() {
+    var hidden = FILTER_KINDS.filter(function (k) { return state.hiddenKinds[k]; }).length;
+    var conf = ['exact', 'rule', 'guess'].filter(function (c) { return state.hiddenConf[c]; }).length;
+    var parts = [];
+    if (hidden) { parts.push('隱藏 ' + hidden + ' 種連線'); }
+    if (conf) { parts.push('隱藏 ' + conf + ' 種信心'); }
+    $('filter-state').textContent = parts.length ? '（' + parts.join('、') + '）' : '（全部顯示）';
+    $('filter-state').classList.toggle('cf-filter-on', parts.length > 0);
+    Object.keys(FILTER_PRESETS).forEach(function (name) {
+      var keep = FILTER_PRESETS[name];
+      var match = FILTER_KINDS.every(function (k) { return !state.hiddenKinds[k] === (!keep || keep.indexOf(k) >= 0); });
+      var button = $('filter-presets').querySelector('[data-preset="' + name + '"]');
+      if (button) { button.setAttribute('aria-pressed', String(match)); }
+    });
+    applyFilters();
+    refreshPath();
+  }
+
+  function applyPreset(name) {
+    var keep = FILTER_PRESETS[name];
+    FILTER_KINDS.forEach(function (k) {
+      state.hiddenKinds[k] = !!keep && keep.indexOf(k) < 0;
+      var box = $('kind-filter').querySelector('[data-kind="' + k + '"]');
+      if (box) { box.checked = !state.hiddenKinds[k]; }
+    });
+    filterChanged();
+  }
+
   function buildFilters() {
     $('kind-filter').innerHTML = FILTER_KINDS.map(function (k) {
       return '<label><input type="checkbox" data-kind="' + k + '" checked>' + esc(EDGE_LABEL[k]) + '</label>';
@@ -1391,14 +1435,17 @@
     }).join('');
     $('kind-filter').addEventListener('change', function (ev) {
       state.hiddenKinds[ev.target.dataset.kind] = !ev.target.checked;
-      applyFilters();
-      refreshPath();
+      filterChanged();
     });
     $('conf-filter').addEventListener('change', function (ev) {
       state.hiddenConf[ev.target.dataset.conf] = !ev.target.checked;
-      applyFilters();
-      refreshPath();
+      filterChanged();
     });
+    $('filter-presets').addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-preset]');
+      if (b) { applyPreset(b.dataset.preset); }
+    });
+    filterChanged();
   }
 
   function buildLegend() {
@@ -1586,7 +1633,12 @@
       history = [];
       redoHistory = [];
       search();
-      return showView(state.indexed ? state.phase : '', true);
+      state.phaseStats = {};
+      if (!state.indexed) { return showView('', true); }
+      var platform = state.platform;
+      return api('/api/stats', { platform: platform }).then(function (r) {
+        if (platform === state.platform) { state.phaseStats = r.stats.phases || {}; }
+      }).catch(function () { /* older server: no sizes */ }).then(function () { return showView(state.phase, true); });
     });
   }
 
@@ -1624,7 +1676,6 @@
   function updateSearchControls() {
     var open = searchPanelOpen();
     $('btn-left').setAttribute('aria-expanded', String(open));
-    $('btn-filters').setAttribute('aria-expanded', String(open && !$('filters').hidden));
   }
 
   function setSearchOpen(open) {
@@ -1800,12 +1851,6 @@
       setSearchOpen(open);
       if (open) { $('q').focus(); }
     });
-    $('btn-filters').addEventListener('click', function () {
-      var open = searchPanelOpen(), filter = $('filters');
-      if (!open) { setSearchOpen(true); }
-      filter.hidden = open && !filter.hidden;
-      updateSearchControls();
-    });
     $('btn-right').addEventListener('click', function () { var open = $('detail').hidden; setInspectorOpen(open, open); });
     $('detail-close').addEventListener('click', function () { setInspectorOpen(false, false); $('btn-right').focus(); });
     $('btn-pin-selection').addEventListener('click', function () { setPinned(selectedNodes(), true); });
@@ -1846,7 +1891,7 @@
       }
     });
     document.addEventListener('click', function (ev) {
-      document.querySelectorAll('.cf-menu[open]').forEach(function (menu) {
+      document.querySelectorAll('.cf-menu[open], .cf-legend-pop[open]').forEach(function (menu) {
         if (!menu.contains(ev.target) || ev.target.closest('.cf-menu-popover button')) { menu.open = false; }
       });
     });
