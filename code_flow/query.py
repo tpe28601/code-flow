@@ -138,6 +138,14 @@ class Flow:
         if row["kind"] in ("module", "library"):
             copy = self.conn.execute("SELECT other_count FROM copies WHERE module=?", (row["id"],)).fetchone()
             out["otherCopies"] = copy["other_count"] if copy else 0
+        if row["kind"] == "function" and row["file"] and row["line_start"]:
+            # Calls inside this function that the indexer could not resolve, with the reason code.
+            rows = self.conn.execute(
+                "SELECT line, name, reason FROM unresolved WHERE file=? AND line BETWEEN ? AND ? ORDER BY line LIMIT 51",
+                (row["file"], row["line_start"], row["line_end"] or row["line_start"])).fetchall()
+            out["unresolved"] = [dict(r) for r in rows[:50]]
+            if len(rows) > 50:
+                out["unresolvedMore"] = True
         for direction in ("out", "in"):
             items, more = self.edges(row["id"], direction, limit=30)
             out["outgoing" if direction == "out" else "incoming"] = [self.edge_dict(e, n) for e, n in items]

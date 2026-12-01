@@ -1281,6 +1281,14 @@ class WebTests(Base):
         self.assertEqual((phases["DXE"]["modules"], phases["PEI"]["modules"]), (2, 1))
         self.assertGreater(phases["DXE"]["functions"], 0)
 
+    def test_node_lists_unresolved_calls_inside_function(self):
+        status, data = self.request("GET", "/api/node?platform=PlatformA&node=UseMemoryManager")
+        self.assertEqual(status, 200)
+        self.assertEqual([(u["name"], u["reason"]) for u in data["node"]["unresolved"]],
+                         [("Manager->Allocate", "member_type_mismatch")])
+        status, data = self.request("GET", "/api/node?platform=PlatformA&node=IdleCpu")
+        self.assertEqual(data["node"]["unresolved"], [])
+
     def test_children_pages_cross_relationship_groups_without_skipping(self):
         node = self.flow.lookup("gEfiCpuArchProtocolGuid")["id"]
         path = f"/api/children?platform=PlatformA&node={node}"

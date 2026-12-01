@@ -2,7 +2,7 @@
 
 把一個 BIOS（EDK2）平台**實際建置**的程式，整理成一份開機流程資料庫（SQLite），提供：
 
-- **網頁流程圖**：沿著 SEC → PEI → DXE → BDS 展開模組、函式、Protocol／PPI 和 Event callback。「SMM 模式」可另外查看系統管理模式的模組和 SMI handler。單擊看細節，雙擊展開或收合分支。右欄可查上下游，也可一鍵展開或收合一層；清空畫布和節點操作可用「復原」還原。
+- **網頁流程圖**：沿著 SEC → PEI → DXE → BDS 展開模組、函式、Protocol／PPI 和 Event callback。「SMM 模式」可另外查看系統管理模式的模組和 SMI handler。單擊選取，雙擊（或 Enter）展開下游；細節面板（空白鍵）有「展開上游」、關係清單、無法解析的呼叫。搜尋結果點一下就加入畫布並接上相關節點。網址會帶目前畫面，可以直接貼給同事；畫布上的操作都可用「復原」還原。
 - **MCP server**：給 OpenCode 等 code agent 查詢，依問題單找到正確的 code，不會跑到其他平台的副本。
 - **CLI**：建索引、查詢、匯入開機 log。
 

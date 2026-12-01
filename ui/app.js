@@ -12,6 +12,29 @@
     fp_assign: '函式指標', installs: '安裝', locates: '取得', depends_on: 'DEPEX', reads_pcd: '讀 PCD',
     writes_pcd: '寫 PCD', uses_table: '用到資料表', table_fn: '表內函式', parallel: '平行／獨立'
   };
+  var UNRESOLVED_REASON = {
+    call_through_variable: '透過變數（函式指標）呼叫，找不到被指定的函式',
+    too_many_candidates: '符合的函式太多，無法判斷是哪一個',
+    static_ptr_never_set: '指標變數在建置集中從來沒有被設定',
+    protocol_impl_not_found: '找不到這個 Protocol 成員的實作',
+    cpp_method_not_found: '找不到對應的 C++ 方法',
+    member_type_mismatch: '結構成員有被指定函式，但型別對不上',
+    member_call: '透過結構成員呼叫，推不出結構型別',
+    callback_is_variable: 'callback 是變數，無法確定是哪個函式',
+    callback_not_found: '找不到 callback 函式',
+    descriptor_not_found: '找不到 Protocol／PPI 描述結構',
+    guid_not_resolved: 'GUID 解不出來',
+    entry_not_found: '找不到模組進入點',
+    missing_source: '原始檔不在建置集裡',
+    host_unreachable: '所在的 Library 函式沒有被用到',
+    guard_protocol_absent: '外層條件要求的 Protocol 在平台上不存在'
+  };
+  var CONFIDENCE_HELP = {
+    exact: '確定：名稱或規則唯一對應。',
+    rule: '規則推得：依 EDK2 慣例推出（例如 Protocol 的安裝與取得、函式指標的指定），通常可信。',
+    guess: '推測：候選不只一個，或只靠名稱比對。請看下方程式碼證據再確認。'
+  };
+
   // Quick edge filters: a few common combinations instead of ticking 14 boxes.
   var FILTER_PRESETS = {
     all: null,
@@ -68,7 +91,7 @@
         'width': 1.6, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle', 'arrow-scale': 0.9,
         'line-color': muted, 'target-arrow-color': muted, 'label': 'data(label)', 'font-size': 9,
         'color': muted, 'text-background-color': cssVar('--tb-bg'), 'text-background-opacity': 0.85,
-        'text-background-padding': 2, 'text-rotation': 'autorotate' } },
+        'text-background-padding': 2, 'text-rotation': 'autorotate', 'min-zoomed-font-size': 5.5 } },
       { selector: 'edge[confidence = "rule"]', style: { 'line-style': 'dashed' } },
       { selector: 'edge[confidence = "guess"]', style: { 'line-style': 'dotted', 'opacity': 0.55 } },
       { selector: 'edge:selected', style: { 'width': 3.5, 'overlay-color': cssVar('--tb-accent'), 'overlay-opacity': 0.18 } },
@@ -401,6 +424,7 @@
   }
 
   function updateButtons() {
+    writeHash();
     $('btn-back').disabled = !history.length;
     $('btn-forward').disabled = !redoHistory.length;
     $('btn-unhide').disabled = !cy.nodes('.cf-hidden-node').length;
@@ -636,6 +660,7 @@
       refreshPath();
       if (detailNode && detailNode.id === id && detailTab === 'summary') { renderSummary(); }
       if (!r.nodes.length && !offset) { toast('這個階段沒有模組。'); }
+      writeHash();
     }).catch(function (err) {
       if (pendingExpand[id] === token && platform === state.platform) { showError(err); }
     }).finally(function () {
@@ -785,6 +810,7 @@
     if (node.nonempty() && !options.preserveSelection) { node.select(); }
     if (state.keepPath) { highlightCrumb(); } else { updatePath(id); }
     renderInspectorHeading();
+    writeHash();
     setInspectorOpen(detailWanted || !!state.preview || !!options.open || !!options.tab);
     showInspectorTab(options.tab || 'summary');
     updateButtons();
@@ -861,7 +887,7 @@
 
   function renderCrumbs() {
     var el = $('crumbs');
-    if (!state.path.length) { el.textContent = '單擊選取，Enter 看細節，雙擊展開下游。'; return; }
+    if (!state.path.length) { el.textContent = '單擊選取，空白鍵看細節，雙擊或 Enter 展開下游。'; return; }
     var directed = state.path.slice(1).every(function (id, i) {
       return cy.getElementById(state.path[i]).edgesTo(cy.getElementById(id)).filter(':visible').nonempty();
     });
@@ -995,6 +1021,16 @@
       });
       if (n.otherCopies != null) { html += '<dt>未建置的其他副本</dt><dd>' + esc(n.otherCopies) + '</dd>'; }
       html += '</dl></details>';
+    }
+    if (n.unresolved && n.unresolved.length) {
+      html += '<details class="cf-section cf-unresolved" open><summary class="cf-section__title">無法解析的呼叫（' +
+        n.unresolved.length + (n.unresolvedMore ? '+' : '') + '）</summary><ul>' + n.unresolved.map(function (u) {
+          var why = UNRESOLVED_REASON[u.reason] || (u.reason.indexOf('scan_error') === 0 ? '掃描這個檔案時出錯' : '');
+          return '<li><code>L' + esc(u.line) + '</code> <code>' + esc(u.name) + '</code><span class="tb-small tb-muted">' +
+            esc(why ? why + '（' + u.reason + '）' : u.reason) + '</span></li>';
+        }).join('') + '</ul><p class="tb-small tb-muted">這些呼叫在流程圖上沒有連線，追流程時要自己看原始碼。</p></details>';
+    } else if (n.kind === 'function' && n.unresolved) {
+      html += '<p class="tb-small tb-muted cf-section">這個函式裡的呼叫都解得出來。</p>';
     }
     if (n.kind !== 'fv') {
       html += '<div class="cf-section cf-relation-tools">' + detailButton('relations', '關係清單…') +
@@ -1334,7 +1370,10 @@
     $('detail-actions').innerHTML = '';
     $('detail-tabs').hidden = true;
     var sites = relationSites(detailEdge), evidence = sitesMarkup(sites);
-    $('detail-content').innerHTML = '<p>' + esc(path) + '</p>' +
+    var levels = Array.from(new Set(sites.map(function (site) { return site.confidence; })));
+    $('detail-content').innerHTML = '<p>' + esc(path) + '</p>' + levels.map(function (level) {
+      return CONFIDENCE_HELP[level] ? '<p class="tb-small cf-conf-help cf-conf-' + esc(level) + '">' + esc(CONFIDENCE_HELP[level]) + '</p>' : '';
+    }).join('') +
       (evidence ? '<h3 class="cf-section__title">程式碼證據</h3>' + evidence :
         '<p class="tb-muted">信心 ' + esc(confidenceText(detailEdge.confidence)) + '。沒有附原始碼片段。</p>');
     setInspectorOpen(true);
@@ -1517,8 +1556,17 @@
   function linkToCanvas(id) {
     var platform = state.platform, epoch = graphEpoch;
     return api('/api/node', { platform: platform, node: id }).then(function (r) {
-      var element = cy.getElementById(id);
-      if (platform !== state.platform || epoch !== graphEpoch || element.empty()) { return; }
+      if (platform !== state.platform || epoch !== graphEpoch) { return; }
+      linkFrom(id, r.node, false);
+    }).catch(function (err) {
+      if (platform === state.platform) { showError(err); }
+    });
+  }
+
+  // Draws the edges between a node and related nodes already on the canvas (from its /api/node detail).
+  function linkFrom(id, detail, quiet) {
+      var element = cy.getElementById(id), r = { node: detail };
+      if (element.empty()) { return; }
       var linked = cy.collection(), first = null, side = 'out';
       cy.batch(function () {
         [['incoming', 'in'], ['outgoing', 'out']].forEach(function (pair) {
@@ -1535,11 +1583,137 @@
       if (first && !element.locked()) { placeNear(first, [id], side); }
       applyFilters();
       refreshPath();
+      if (quiet) { return; }
       revealNodes(element.union(linked));
       if (linked.length) { toast('已接上畫布上的 ' + linked.length + ' 個相關節點。'); }
-    }).catch(function (err) {
-      if (platform === state.platform) { showError(err); }
+  }
+
+  // ---- 深連結：網址帶平台、階段、手動加入／展開的節點和選取 ----
+  var hashTimer = null, restoringHash = false, hashReady = false;
+  function splitList(text) { return text ? text.split('|').filter(Boolean) : []; }
+  function readHash() {
+    var h = new URLSearchParams(location.hash.slice(1));
+    return { p: h.get('p') || '', ph: h.get('ph') || '', a: splitList(h.get('a')), x: splitList(h.get('x')),
+      u: splitList(h.get('u')), n: h.get('n') || '' };
+  }
+
+  function linkHash() {
+    var params = new URLSearchParams();
+    if (state.platform) { params.set('p', state.platform); }
+    if (state.phase) { params.set('ph', state.phase); }
+    var base = state.phase ? ['phase:' + state.phase] : overviewPhases().map(function (p) { return 'phase:' + p; });
+    var added = cy.nodes().filter(function (n) {
+      var kind = n.data('kind');
+      return n.data('standalone') && kind !== 'mark' && kind !== 'more' && kind !== 'fv' && base.indexOf(n.id()) < 0 &&
+        !(state.expandedBy[n.id()] || []).length;
+    }).map(function (n) { return n.id(); });
+    var expanded = Object.keys(state.expanded).filter(function (id) { return state.expanded[id] && cy.getElementById(id).nonempty(); });
+    var around = Object.keys(state.neighborhoods).filter(function (id) { return cy.getElementById(id).nonempty(); })
+      .map(function (id) { return id + '~' + state.neighborhoods[id]; });
+    if (added.length) { params.set('a', added.join('|')); }
+    if (expanded.length) { params.set('x', expanded.join('|')); }
+    if (around.length) { params.set('u', around.join('|')); }
+    if (state.selected && cy.getElementById(state.selected).nonempty()) { params.set('n', state.selected); }
+    return '#' + params.toString();
+  }
+
+  function writeHash(now) {
+    if (restoringHash || !hashReady || !cy || !state.platform) { return; }
+    clearTimeout(hashTimer);
+    function write() {
+      if (restoringHash || !hashReady) { return; }
+      var hash = linkHash();
+      if (location.hash !== hash) { window.history.replaceState(null, '', hash); }
+    }
+    if (now) { write(); } else { hashTimer = setTimeout(write, 300); }
+  }
+
+  function addById(id) {
+    if (cy.getElementById(id).nonempty()) { return Promise.resolve(); }
+    if (id.indexOf('phase:') === 0 && PHASES.indexOf(id.slice(6)) >= 0) {
+      addNode({ id: id, kind: 'phase', name: id.slice(6) });
+      linkPhases();
+      return Promise.resolve();
+    }
+    return api('/api/node', { platform: state.platform, node: id }).then(function (r) {
+      var n = r.node;
+      addNode({ id: n.id, kind: n.kind, name: n.name, phase: n.phase, module: n.module, at: n.at });
+      placeNear(cy.collection(), [n.id], 'out');
+      linkFrom(n.id, n, true);
+    }).catch(function () { /* the node is gone after a re-index: skip it */ });
+  }
+
+  function restoreHash(link) {
+    restoringHash = true;
+    var epoch = graphEpoch, steps = Promise.resolve();
+    function alive() { return epoch === graphEpoch; }
+    link.a.forEach(function (id) { steps = steps.then(function () { return alive() && addById(id); }); });
+    link.x.forEach(function (id) {
+      steps = steps.then(function () {
+        if (alive() && cy.getElementById(id).nonempty() && !state.expanded[id]) { return expand(id, 0, true, true); }
+      });
     });
+    link.u.forEach(function (entry) {
+      var cut = entry.lastIndexOf('~'), id = entry.slice(0, cut), mode = entry.slice(cut + 1);
+      steps = steps.then(function () {
+        var node = cy.getElementById(id);
+        if (!alive() || node.empty() || state.neighborhoods[id]) { return; }
+        var platform = state.platform, directions = mode === 'in' ? ['in'] : ['in', 'out'];
+        return Promise.all(directions.map(function (d) {
+          return collectRelations(platform, id, d, function () { return alive() && platform === state.platform; });
+        })).then(function (sides) {
+          if (alive() && sides.every(Boolean)) { addRelations(node.data(), sides, mode === 'in' ? 'in' : 'both'); }
+        });
+      });
+    });
+    return steps.then(function () {
+      if (!alive()) { return; }
+      history = [];
+      redoHistory = [];
+      if (link.a.length || link.x.length || link.u.length) { layout(); }
+      if (link.n && cy.getElementById(link.n).nonempty()) { select(link.n); }
+      updateButtons();
+    }).catch(showError).finally(function () {
+      restoringHash = false;
+      writeHash(true);
+    });
+  }
+
+  // ---- 鍵盤：方向鍵在相鄰節點間移動選取 ----
+  function moveSelection(key) {
+    var nodes = cy.nodes(':visible'), current = state.selected && cy.getElementById(state.selected);
+    if (!nodes.length) { return; }
+    var next = null;
+    if (!current || current.empty() || !current.visible()) {
+      var ext = cy.extent(), mid = { x: (ext.x1 + ext.x2) / 2, y: (ext.y1 + ext.y2) / 2 };
+      next = nodes.min(function (n) { var p = n.position(); return Math.hypot(p.x - mid.x, p.y - mid.y); }).ele;
+    } else {
+      var at = current.position();
+      // Up/Down follow the drawn edges (branches before the next phase); Left/Right move along the row.
+      function along(edges, end) {
+        var real = edges.filter(function (e) { return e.visible() && e.data('kind') !== 'next' && e.data('kind') !== 'parallel'; });
+        return (real.nonempty() ? real : edges.filter(':visible'))[end]();
+      }
+      var linked = key === 'ArrowUp' ? along(current.incomers('edge'), 'sources') :
+        key === 'ArrowDown' ? along(current.outgoers('edge'), 'targets') : cy.collection();
+      linked = linked.not(current).filter(':visible');
+      var pool = linked.nonempty() ? linked : nodes.not(current).filter(function (n) {
+        var p = n.position();
+        if (key === 'ArrowUp') { return p.y < at.y - 5; }
+        if (key === 'ArrowDown') { return p.y > at.y + 5; }
+        if (key === 'ArrowLeft') { return p.x < at.x - 5 && Math.abs(p.y - at.y) < 60; }
+        return p.x > at.x + 5 && Math.abs(p.y - at.y) < 60;
+      });
+      if (!pool.length) { return; }
+      var vertical = key === 'ArrowUp' || key === 'ArrowDown';
+      next = pool.min(function (n) {
+        var p = n.position(), dx = Math.abs(p.x - at.x), dy = Math.abs(p.y - at.y);
+        return vertical ? dy + dx * 0.6 : dx + dy * 3;
+      }).ele;
+    }
+    if (!next) { return; }
+    select(next.id());
+    revealNodes(next);
   }
 
   function download(name, href) {
@@ -1874,10 +2048,27 @@
         else if (document.body.classList.contains('cf-max') && !document.fullscreenElement) { setMax(false); }
         else if (!$('detail').hidden) { setInspectorOpen(false, false); }
       }
-      if (!typing && ev.key === 'Enter' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && state.selected &&
-          !ev.target.closest('button, a, summary, [role="button"]') && !document.querySelector('dialog[open]')) {
-        ev.preventDefault();
-        setInspectorOpen(true, true);
+      var onCanvas = !typing && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !document.querySelector('dialog[open]') &&
+        !ev.target.closest('button, a, summary, select, details, [role="button"], [role="separator"], #detail');
+      if (onCanvas && state.indexed) {
+        var picked = state.selected && cy.getElementById(state.selected), handled = true;
+        if (ev.key === '/') {
+          setSearchOpen(true);
+          $('q').focus();
+          $('q').select();
+        } else if (ev.key === 'f' || ev.key === 'F') {
+          fitGraph();
+        } else if (ev.key === ' ' && state.selected) {
+          var show = $('detail').hidden;
+          setInspectorOpen(show, show);
+        } else if (ev.key === 'Enter' && picked && picked.nonempty()) {
+          if (!state.expanded[state.selected]) { onTap(picked); }
+        } else if (ev.key === 'Backspace' && picked && picked.nonempty()) {
+          if (state.expanded[state.selected]) { collapse(state.selected); }
+        } else if (/^Arrow(Up|Down|Left|Right)$/.test(ev.key)) {
+          moveSelection(ev.key);
+        } else { handled = false; }
+        if (handled) { ev.preventDefault(); }
       }
       if (!typing && (ev.ctrlKey || ev.metaKey) && !ev.altKey) {
         var key = ev.key.toLowerCase();
@@ -1996,7 +2187,22 @@
         return loadPlatforms(body.name).then(function () { startIndex(body.name); });
       }).catch(function (err) { $('add-error').textContent = err.message; });
     });
-    loadPlatforms().catch(showError);
+    var link = readHash();
+    if (link.p) { state.phase = PHASES.indexOf(link.ph) >= 0 ? link.ph : ''; }
+    loadPlatforms(link.p || undefined).then(function () {
+      hashReady = true;
+      if (link.p && link.p === state.platform && state.indexed) { return restoreHash(link); }
+      writeHash(true);
+    }).catch(function (err) { hashReady = true; showError(err); });
+    window.addEventListener('hashchange', function () {
+      if (location.hash !== linkHash()) { location.reload(); }
+    });
+    $('btn-link').addEventListener('click', function () {
+      writeHash(true);
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(location.href).then(function () { toast('已複製目前畫面的連結。'); }).catch(showError);
+      }
+    });
   }
 
   if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', init); } else { init(); }
