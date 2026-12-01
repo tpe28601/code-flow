@@ -1,0 +1,12 @@
+MODULE_NAME = TimerDxe
+MODULE_FILE = TimerDxe.inf
+MODULE_DIR = $(WORKSPACE)/PlatformA/TimerDxe
+MODULE_RELATIVE_DIR = PlatformA/TimerDxe
+ARCH = X64
+WORKSPACE = C:\nowhere
+BIN_DIR = $(BUILD_DIR)\X64
+STATIC_LIBRARY_FILES =  \
+    $(BIN_DIR)\MdePkg\Library\BaseLib\BaseLib\OUTPUT\BaseLib.lib \
+    $(OUTPUT_DIR)\self.lib
+
+all: mbuild

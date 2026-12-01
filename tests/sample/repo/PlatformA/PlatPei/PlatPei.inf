@@ -1,0 +1,12 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = PlatPei
+  FILE_GUID      = 9A2E3F10-1111-4B2C-9D51-0123456789AB
+  MODULE_TYPE    = PEIM
+  ENTRY_POINT    = PlatPeiEntry
+[Sources]
+  PlatPei.c
+[Packages]
+  MdePkg/MdePkg.dec
+[Depex]
+  TRUE

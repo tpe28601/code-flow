@@ -1,0 +1,3 @@
+Loading PEIM at 0x00000FF0000 EntryPoint=0x00000FF0100 PlatPei.efi
+Loading driver at 0x0007E000000 EntryPoint=0x0007E000100 TimerDxe.efi
+Loading driver at 0x0007E100000 EntryPoint=0x0007E100100 CpuDxe.efi

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.db
+*.db.tmp
+.venv/
+docs/opencode-skill/
+docs/opencode_adjust_prompt.md

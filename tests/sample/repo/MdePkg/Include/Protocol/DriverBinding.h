@@ -1,0 +1,16 @@
+#ifndef __DRIVER_BINDING_H__
+#define __DRIVER_BINDING_H__
+typedef struct _EFI_DRIVER_BINDING_PROTOCOL EFI_DRIVER_BINDING_PROTOCOL;
+typedef EFI_STATUS (EFIAPI *EFI_DRIVER_BINDING_SUPPORTED)(IN EFI_DRIVER_BINDING_PROTOCOL *This, IN EFI_HANDLE Controller);
+typedef EFI_STATUS (EFIAPI *EFI_DRIVER_BINDING_START)(IN EFI_DRIVER_BINDING_PROTOCOL *This, IN EFI_HANDLE Controller);
+typedef EFI_STATUS (EFIAPI *EFI_DRIVER_BINDING_STOP)(IN EFI_DRIVER_BINDING_PROTOCOL *This, IN EFI_HANDLE Controller);
+struct _EFI_DRIVER_BINDING_PROTOCOL {
+  EFI_DRIVER_BINDING_SUPPORTED    Supported;
+  EFI_DRIVER_BINDING_START        Start;
+  EFI_DRIVER_BINDING_STOP         Stop;
+  UINT32                          Version;
+  EFI_HANDLE                      ImageHandle;
+  EFI_HANDLE                      DriverBindingHandle;
+};
+extern EFI_GUID gEfiDriverBindingProtocolGuid;
+#endif

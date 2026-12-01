@@ -1,0 +1,15 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = TimerDxe
+  FILE_GUID      = F2765DEC-6B41-11D5-8E71-00902707B35E
+  MODULE_TYPE    = DXE_DRIVER
+  ENTRY_POINT    = TimerDriverInitialize
+[Sources]
+  Timer.c
+[Packages]
+  MdePkg/MdePkg.dec
+[Protocols]
+  gEfiCpuArchProtocolGuid    ## CONSUMES
+  gEfiTimerArchProtocolGuid  ## PRODUCES
+[Depex]
+  gEfiCpuArchProtocolGuid

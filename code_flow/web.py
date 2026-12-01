@@ -1,0 +1,343 @@
+"""Code Flow local HTTP server (127.0.0.1 only, TOOL-SPEC security rules)."""
+
+import argparse
+import errno
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import threading
+import time
+import traceback
+from urllib.parse import parse_qs
+import webbrowser
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from code_flow import platforms
+from code_flow.indexer import Indexer
+from code_flow.paths import ROOT, ToolError, data_dir, read_json
+from code_flow.query import Flow
+
+MAX_BODY = 1024 * 1024
+CHILD_CAP = 2000  # most children one expand may return when the page asks for "no limit"
+# Cytoscape 3.30.2 injects one fixed <style> element for its container; allow exactly that one by hash.
+CYTOSCAPE_STYLE = "'sha256-pgvDUBa4IjFA2yuSJ2cqcyxmNYJMborsd0ORcRv9vw8='"
+STATIC_FILES = {
+    "/": ("index.html", "text/html"),
+    "/index.html": ("index.html", "text/html"),
+    "/style.css": ("style.css", "text/css"),
+    "/app.js": ("app.js", "text/javascript"),
+    "/ui-kit.css": ("ui-kit.css", "text/css"),
+    "/tb-theme.js": ("tb-theme.js", "text/javascript"),
+    "/tb-icons.js": ("tb-icons.js", "text/javascript"),
+    "/vendor/cytoscape.min.js": ("vendor/cytoscape.min.js", "text/javascript"),
+    "/vendor/dagre.min.js": ("vendor/dagre.min.js", "text/javascript"),
+    "/vendor/cytoscape-dagre.js": ("vendor/cytoscape-dagre.js", "text/javascript"),
+}
+
+
+class HttpError(Exception):
+    def __init__(self, status, code, message, **detail):
+        super().__init__(message)
+        self.status = status
+        self.response = {"ok": False, "error": {"code": code, "message": message, "detail": detail}}
+
+
+def loopback_origins(port):
+    return (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
+
+
+class IndexJob:
+    """At most one index run at a time, in a background thread."""
+
+    def __init__(self, data):
+        self.data = data
+        self.lock = threading.Lock()
+        self.state = {"state": "idle"}
+
+    def start(self, name):
+        record = platforms.get(self.data, name)
+        with self.lock:
+            if self.state.get("state") == "running":
+                raise HttpError(409, "JOB_BUSY", "已經有索引工作在跑。")
+            self.state = {"state": "running", "platform": name, "stage": "", "message": "", "startedAt": time.time()}
+        threading.Thread(target=self.run, args=(record,), daemon=True).start()
+        return self.state
+
+    def run(self, record):
+        def progress(stage, message):
+            self.state.update(stage=stage, message=message)
+        try:
+            meta = Indexer(record, platforms.db_path(self.data, record["name"]), progress).run()
+            self.state.update(state="done", stats=meta["stats"], seconds=meta["seconds"])
+        except ToolError as exc:
+            self.state.update(state="failed", error={"code": exc.code, "message": str(exc), "detail": exc.detail})
+        except Exception as exc:  # keep the server alive, report the failure
+            traceback.print_exc(file=sys.stderr)
+            self.state.update(state="failed", error={"code": "INTERNAL", "message": str(exc)})
+
+
+class Api:
+    def __init__(self, data, manifest, server):
+        self.data, self.manifest, self.server = data, manifest, server
+        self.job = IndexJob(data)
+        self.started = time.time()
+
+    def flow(self, name):
+        """Open a connection for one request. Windows cannot replace flow.db while any connection holds it,
+        so nothing stays open between requests (opening SQLite takes about a millisecond)."""
+        if not name:
+            raise HttpError(400, "INVALID_ARGUMENTS", "需要 platform。")
+        return Flow(self.data, name)
+
+    def route(self, method, path, query, body):
+        q = {k: v[-1] for k, v in query.items()}
+        if method == "GET" and path == "/api/health":
+            return 200, {"ok": True, "id": self.manifest["id"], "version": self.manifest["version"],
+                         "pid": os.getpid(), "port": self.server.server_port,
+                         "uptimeSec": int(time.time() - self.started)}
+        if method == "GET" and path == "/api/info":
+            return 200, {**self.manifest, "dataDir": str(self.data)}
+        if method == "GET" and path == "/api/platforms":
+            return 200, {"ok": True, "platforms": platforms.list_all(self.data), "job": self.job.state}
+        if method == "POST" and path == "/api/platforms":
+            record = platforms.add(self.data, body.get("name"), body.get("repo") or "", body.get("buildDir") or None,
+                                   body.get("fdf") or None, body.get("infList") or None,
+                                   overwrite=body.get("confirm") is True,
+                                   packages_path=body.get("packagesPath") or None,
+                                   dsc=body.get("dsc") or None, defines=body.get("defines") or None)
+            return 200, {"ok": True, "platform": record}
+        if method == "POST" and path == "/api/index":
+            return 200, {"ok": True, "job": self.job.start(body.get("platform"))}
+        if method == "GET" and path == "/api/job":
+            return 200, {"ok": True, "job": self.job.state}
+        flow = self.flow(q.get("platform"))
+        try:
+            return self.flow_route(flow, method, path, q)
+        finally:
+            flow.close()
+
+    def flow_route(self, flow, method, path, q):
+        if method == "GET" and path == "/api/children":
+            offset = int(q.get("offset") or 0)
+            # limit 0 means "no limit"; still capped so one click can't freeze the browser.
+            limit = int(q.get("limit") or 50)
+            limit = CHILD_CAP if limit <= 0 else min(limit, CHILD_CAP)
+            return 200, {"ok": True, **flow.children(q.get("node", ""), limit, max(0, offset))}
+        if method == "GET" and path == "/api/node":
+            return 200, {"ok": True, "node": flow.get_node(q.get("node", ""))}
+        if method == "GET" and path == "/api/search":
+            return 200, {"ok": True, "results": flow.search(q.get("q", ""))}
+        if method == "GET" and path == "/api/code":
+            return 200, {"ok": True, **flow.read_code(q.get("node") or None, q.get("file") or None,
+                                                      int(q["start"]) if q.get("start") else None,
+                                                      int(q["end"]) if q.get("end") else None)}
+        if method == "GET" and path == "/api/trace":
+            return 200, {"ok": True, **flow.trace(q.get("from", ""), q.get("to", ""))}
+        if method == "GET" and path == "/api/stats":
+            return 200, {"ok": True, "stats": flow.stats()}
+        raise HttpError(404, "NOT_FOUND", "沒有這個 API。")
+
+
+class LocalServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "CodeFlow"
+    timeout = 15
+
+    def log_message(self, format, *args):
+        pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:
+            pass
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        ancestors = " ".join(("'self'", *self.server.hub_origins))
+        theme_sources = " ".join(f"{origin}/tool-theme.css" for origin in self.server.hub_origins)
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'self'; style-src 'self' {CYTOSCAPE_STYLE} {theme_sources}; img-src 'self' data: blob:; "
+                         f"base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def send_bytes(self, status, content_type, content):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(content)
+
+    def send_json(self, status, value):
+        self.send_bytes(status, "application/json; charset=utf-8",
+                        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+    def validate_host(self):
+        hosts = self.headers.get_all("Host", [])
+        port = self.server.server_port
+        if len(hosts) != 1 or hosts[0].lower() not in (f"localhost:{port}", f"127.0.0.1:{port}"):
+            raise HttpError(403, "FORBIDDEN_HOST", "Host 必須是此伺服器的 loopback 位址。")
+
+    def read_body(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        size = int(lengths[0]) if len(lengths) == 1 and re.fullmatch(r"[0-9]{1,10}", lengths[0]) else None
+        raw = self.rfile.read(size) if size is not None and size <= MAX_BODY else b""
+        if self.headers.get_all("X-Toolbox-Request") != ["1"]:
+            raise HttpError(403, "MISSING_TOOLBOX_HEADER", "缺少 X-Toolbox-Request: 1。")
+        origins = self.headers.get_all("Origin", [])
+        allowed = (*loopback_origins(self.server.server_port), *self.server.hub_origins)
+        if origins and (len(origins) != 1 or origins[0].lower() not in allowed):
+            raise HttpError(403, "FORBIDDEN_ORIGIN", "不允許此請求來源。")
+        types = self.headers.get_all("Content-Type", [])
+        if len(types) != 1 or types[0].partition(";")[0].strip().lower() != "application/json":
+            raise HttpError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type 必須是 application/json。")
+        if size is None:
+            raise HttpError(400, "INVALID_BODY_LENGTH", "需要有效的 Content-Length。")
+        if size > MAX_BODY:
+            self.close_connection = True
+            raise HttpError(413, "PAYLOAD_TOO_LARGE", "請求內容上限為 1 MB。")
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError) as exc:
+            raise HttpError(400, "BAD_JSON", "請提供有效的 UTF-8 JSON 物件。") from exc
+        if not isinstance(value, dict):
+            raise HttpError(400, "BAD_JSON", "請求本體必須是 JSON 物件。")
+        return value
+
+    def handle_request(self):
+        try:
+            self.validate_host()
+            method = "GET" if self.command == "HEAD" else self.command
+            if method not in ("GET", "POST"):
+                raise HttpError(405, "METHOD_NOT_ALLOWED", "不支援此 HTTP 方法。")
+            body = self.read_body() if method == "POST" else {}
+            path, _, raw_query = self.path.partition("?")
+            if method == "GET" and path in STATIC_FILES:
+                name, content_type = STATIC_FILES[path]
+                self.send_bytes(200, f"{content_type}; charset=utf-8", (ROOT / "ui" / name).read_bytes())
+                return
+            if method == "GET" and path == "/favicon.ico":
+                self.send_bytes(204, "image/x-icon", b"")
+                return
+            status, result = self.server.api.route(method, path, parse_qs(raw_query, keep_blank_values=True), body)
+            self.send_json(status, result)
+        except HttpError as exc:
+            self.send_json(exc.status, exc.response)
+        except ToolError as exc:
+            status = 404 if exc.code.endswith("NOT_FOUND") or exc.code == "NOT_INDEXED" else 400
+            self.send_json(status, {"ok": False, "error": {"code": exc.code, "message": str(exc),
+                                                           "detail": exc.detail}})
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+        except Exception as exc:
+            self.close_connection = True
+            print(f"Web request failed: {exc}", file=sys.stderr)
+            self.send_json(500, HttpError(500, "INTERNAL", "伺服器處理請求時發生錯誤。").response)
+
+    do_GET = do_HEAD = do_POST = do_DELETE = do_OPTIONS = do_PUT = do_PATCH = handle_request
+
+
+def parent_alive(pid):
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def watch_parent(server, pid):
+    while parent_alive(pid):
+        time.sleep(1)
+    server.shutdown()
+
+
+def bind_server(port, default):
+    candidates = [port] if port is not None else [*range(default, default + 21), 0]
+    for candidate in candidates:
+        try:
+            return LocalServer(("127.0.0.1", candidate), Handler)
+        except OSError as exc:
+            if port is None and candidate != 0:
+                continue
+            code = getattr(exc, "winerror", None) or exc.errno
+            if code in (10048, errno.EADDRINUSE):
+                reason = "port 已被其他程式佔用"
+            elif code in (10013, errno.EACCES):
+                reason = "port 被 Windows 保留或拒絕存取"
+            else:
+                reason = str(exc)
+            raise ToolError("BIND_FAILED", f"無法監聽 127.0.0.1:{candidate}，{reason}", 5) from exc
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--open-browser", action="store_true")
+    parser.add_argument("--parent-pid", type=int, default=0)
+    parser.add_argument("--data-dir")
+    parser.add_argument("--hub-origin")
+    args = parser.parse_args(argv)
+    hub_port = 8700
+    if args.hub_origin:
+        match = re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):([0-9]{1,5})", args.hub_origin, re.I)
+        if not match:
+            parser.error("--hub-origin must be an HTTP loopback origin with a port")
+        hub_port = int(match[1])
+    try:
+        data = data_dir(args.data_dir)
+        manifest = read_json(ROOT / "tool.json")
+        for file, _ in set(STATIC_FILES.values()):
+            if not (ROOT / "ui" / file).is_file():
+                raise ToolError("ASSET_MISSING", f"缺少介面檔案 {file}。", 1)
+        server = bind_server(args.port, manifest["web"]["defaultPort"])
+    except (ToolError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return getattr(exc, "exit_code", 1)
+    with server:
+        server.hub_origins = loopback_origins(hub_port)
+        server.api = Api(data, manifest, server)
+        url = f"http://127.0.0.1:{server.server_port}"
+        print(f"READY {url}", flush=True)
+        if args.parent_pid:
+            threading.Thread(target=watch_parent, args=(server, args.parent_pid), daemon=True).start()
+        if args.open_browser:
+            threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

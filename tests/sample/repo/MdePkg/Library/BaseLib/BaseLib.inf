@@ -1,0 +1,12 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = BaseLib
+  FILE_GUID      = 27D67720-EA68-48ae-93DA-A3A074C90E30
+  MODULE_TYPE    = BASE
+  LIBRARY_CLASS  = BaseLib
+[Sources]
+  BaseLib.c
+[Sources.X64]
+  X64/CpuSleep.nasm
+[Packages]
+  MdePkg/MdePkg.dec

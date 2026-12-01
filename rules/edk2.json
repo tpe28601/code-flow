@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "_comment": "EDK2 call rules. Each rule matches a plain call or a member call (gBS->X, gSmst->X, (*PeiServices)->X) by name. Argument indexes are 0-based. Use `memberArgShift` when the member form passes an extra first argument (PeiServices / This). `fnArgByCount` (e.g. {3: 1}) picks the callback position by argument count when one name has two signatures. `guid` gives a fixed GUID when the call has none (driver binding helpers). Member calls count `This` as argument 0 when the code passes it (UEFI protocols). Company APIs go in a local file, never here: %LOCALAPPDATA%\\DevToolbox\\code-flow\\rules\\*.json (same format, only `calls`).",
+  "serviceRoots": ["gBS", "gRT", "gST", "gDS", "gSmst", "gMmst", "PeiServices", "(*PeiServices)", "*PeiServices", "mSmst", "gSmmBase2", "SystemTable", "BootServices"],
+  "calls": [
+    { "name": "InstallProtocolInterface",            "edge": "installs", "guidArg": 1, "instanceArg": 3 },
+    { "name": "ReinstallProtocolInterface",          "edge": "installs", "guidArg": 1, "instanceArg": 3 },
+    { "name": "SmmInstallProtocolInterface",         "edge": "installs", "guidArg": 1, "instanceArg": 3 },
+    { "name": "MmInstallProtocolInterface",          "edge": "installs", "guidArg": 1, "instanceArg": 3 },
+    { "name": "InstallMultipleProtocolInterfaces",   "edge": "installs", "pairsFrom": 1 },
+    { "name": "SmmInstallMultipleProtocolInterfaces","edge": "installs", "pairsFrom": 1 },
+
+    { "name": "EfiLibInstallDriverBinding",               "edge": "installs", "guid": "gEfiDriverBindingProtocolGuid", "instanceArg": 2 },
+    { "name": "EfiLibInstallDriverBindingComponentName2", "edge": "installs", "guid": "gEfiDriverBindingProtocolGuid", "instanceArg": 2 },
+    { "name": "EfiLibInstallAllDriverProtocols",          "edge": "installs", "guid": "gEfiDriverBindingProtocolGuid", "instanceArg": 2 },
+    { "name": "EfiLibInstallAllDriverProtocols2",         "edge": "installs", "guid": "gEfiDriverBindingProtocolGuid", "instanceArg": 2 },
+
+    { "name": "LocateProtocol",      "edge": "locates", "guidArg": 0, "bindArg": 2 },
+    { "name": "SmmLocateProtocol",   "edge": "locates", "guidArg": 0, "bindArg": 2 },
+    { "name": "MmLocateProtocol",    "edge": "locates", "guidArg": 0, "bindArg": 2 },
+    { "name": "HandleProtocol",      "edge": "locates", "guidArg": 1, "bindArg": 2 },
+    { "name": "SmmHandleProtocol",   "edge": "locates", "guidArg": 1, "bindArg": 2 },
+    { "name": "OpenProtocol",        "edge": "locates", "guidArg": 1, "bindArg": 2 },
+    { "name": "LocateHandleBuffer",  "edge": "locates", "guidArg": 1 },
+    { "name": "LocateHandle",        "edge": "locates", "guidArg": 1 },
+    { "name": "EfiLocateProtocolBuffer", "edge": "locates", "guidArg": 0 },
+
+    { "name": "PeiServicesInstallPpi",   "edge": "installs", "ppiListArg": 0 },
+    { "name": "InstallPpi",              "edge": "installs", "ppiListArg": 0, "memberArgShift": 1 },
+    { "name": "PeiServicesReInstallPpi", "edge": "installs", "ppiListArg": 1 },
+    { "name": "ReInstallPpi",            "edge": "installs", "ppiListArg": 1, "memberArgShift": 1 },
+    { "name": "PeiServicesLocatePpi",    "edge": "locates", "guidArg": 0, "bindArg": 3 },
+    { "name": "LocatePpi",               "edge": "locates", "guidArg": 0, "bindArg": 3, "memberArgShift": 1 },
+    { "name": "PeiServicesNotifyPpi",    "edge": "notify", "notifyListArg": 0 },
+    { "name": "NotifyPpi",               "edge": "notify", "notifyListArg": 0, "memberArgShift": 1 },
+
+    { "name": "CreateEvent",                  "edge": "notify", "fnArg": 2, "eventFromArg": 0 },
+    { "name": "CreateEventEx",                "edge": "notify", "fnArg": 2, "guidArg": 4, "eventFromArg": 0 },
+    { "name": "EfiCreateProtocolNotifyEvent", "edge": "notify", "fnArg": 2, "guidArg": 0 },
+    { "name": "EfiNamedEventListen",          "edge": "notify", "fnArg": 2, "guidArg": 0 },
+    { "name": "EfiCreateEventReadyToBootEx",  "edge": "notify", "fnArg": 1, "event": "ReadyToBoot" },
+    { "name": "EfiCreateEventLegacyBootEx",   "edge": "notify", "fnArg": 1, "event": "LegacyBoot" },
+    { "name": "SmmRegisterProtocolNotify",    "edge": "notify", "fnArg": 1, "guidArg": 0 },
+    { "name": "MmRegisterProtocolNotify",     "edge": "notify", "fnArg": 1, "guidArg": 0 },
+
+    { "name": "RegisterResetNotify",          "edge": "notify", "fnArg": 1, "memberOnly": true, "event": "ResetSystem" },
+    { "name": "RegisterKeyNotify",            "edge": "notify", "fnArg": 2, "memberOnly": true, "event": "KeyNotify" },
+    { "name": "RegisterCpuInterruptHandler",  "edge": "notify", "fnArg": 1, "event": "CpuInterrupt" },
+    { "name": "RegisterInterruptHandler",     "edge": "notify", "fnArg": 2, "memberOnly": true, "event": "CpuInterrupt" },
+    { "name": "RegisterSecurity2Handler",     "edge": "notify", "fnArg": 0, "event": "SecurityHandler" },
+    { "name": "RegisterSecurityHandler",      "edge": "notify", "fnArg": 0, "event": "SecurityHandler" },
+    { "name": "RegisterSmpAuthCallback",      "edge": "notify", "fnArg": 1, "memberOnly": true, "event": "BluetoothLe" },
+    { "name": "RegisterSmpGetDataCallback",   "edge": "notify", "fnArg": 1, "memberOnly": true, "event": "BluetoothLe" },
+    { "name": "RegisterSmpSetDataCallback",   "edge": "notify", "fnArg": 1, "memberOnly": true, "event": "BluetoothLe" },
+    { "name": "RegisterLinkConnectCompleteCallback", "edge": "notify", "fnArg": 1, "memberOnly": true, "event": "BluetoothLe" },
+
+    { "name": "SmiHandlerRegister", "edge": "smi_handler", "fnArg": 0, "guidArg": 1, "event": "RootSmi" },
+    { "name": "MmiHandlerRegister", "edge": "smi_handler", "fnArg": 0, "guidArg": 1, "event": "RootSmi" },
+    { "name": "Register", "edge": "smi_handler", "fnArg": 1, "memberOnly": true, "receiverPattern": "Dispatch", "eventFromReceiver": true }
+  ],
+  "eventTypes": {
+    "EVT_SIGNAL_EXIT_BOOT_SERVICES": "ExitBootServices",
+    "EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE": "VirtualAddressChange",
+    "EVT_TIMER": "Timer"
+  },
+  "pcd": {
+    "read": "^(?:Fixed|Feature|Patch)?PcdGet(?:8|16|32|64|Ptr|Bool|Size)?$|^PcdGetEx\\w*$|^FeaturePcdGet$|^FixedPcdGet\\w*$",
+    "write": "^PcdSet\\w*$|^PatchPcdSet\\w*$"
+  }
+}

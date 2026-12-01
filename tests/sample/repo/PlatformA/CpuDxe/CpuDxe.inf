@@ -1,0 +1,21 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = CpuDxe
+  FILE_GUID      = 1A1E4886-9517-440e-9FDE-3BE44CEE2136
+  MODULE_TYPE    = DXE_DRIVER
+  ENTRY_POINT    = InitializeCpuDxe
+[Sources]
+  CpuDxe.c
+  CpuMemory.c
+  CpuOverride.c
+[Packages]
+  $(EDK_ROOT_NOT_SET)/MdePkg/MdePkg.dec
+  $(PLAT_PKG)/PlatformA.dec
+[LibraryClasses]
+  BaseLib
+[Protocols]
+  gEfiCpuArchProtocolGuid    ## PRODUCES
+[Pcd]
+  gSampleTokenSpaceGuid.PcdSampleCpuMode
+[Depex]
+  TRUE

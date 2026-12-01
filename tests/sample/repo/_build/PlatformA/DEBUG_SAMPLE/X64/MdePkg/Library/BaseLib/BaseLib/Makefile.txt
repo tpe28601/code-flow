@@ -1,0 +1,11 @@
+MODULE_NAME = BaseLib
+MODULE_FILE = BaseLib.inf
+MODULE_DIR = $(WORKSPACE)/MdePkg/Library/BaseLib
+MODULE_RELATIVE_DIR = MdePkg/Library/BaseLib
+ARCH = X64
+WORKSPACE = C:\nowhere
+BIN_DIR = $(BUILD_DIR)\X64
+STATIC_LIBRARY_FILES =  \
+    $(OUTPUT_DIR)\self.lib
+
+all: mbuild

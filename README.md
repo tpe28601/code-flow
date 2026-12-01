@@ -1,0 +1,135 @@
+# Code Flow
+
+把一個 BIOS（EDK2）平台**實際建置**的程式，整理成一份開機流程資料庫（SQLite），提供：
+
+- **網頁流程圖**：從 SEC → PEI → DXE → SMM → BDS 一層一層點開，看模組、函式、Protocol／PPI、Event callback、SMI handler。可以只看單一階段（標出開始與結束）、返回上一步、全部收合、只看上下游、調整每次顯示幾個，全視窗／全螢幕，也可以切換成圓形節點散開的「散開」排版。單擊看細節、雙擊展開；也可以切到「選取」模式框選多個節點一起移動。
+- **MCP server**：給 OpenCode 等 code agent 查詢，依問題單找到正確的 code，不會跑到其他平台的副本。
+- **CLI**：建索引、查詢、匯入開機 log。
+
+只用 Python 3.10+ 標準函式庫，完全離線。網頁圖形用 Cytoscape.js＋dagre（MIT，已放在 `ui/vendor/`）。
+
+## 快速開始
+
+```bat
+rem 1. 新增平台（repo 根目錄 + Build 輸出；FDF 選填，用來決定開機順序）
+Run-CLI.bat platform-add --name PlatformA --repo C:\src\sample --build-dir Build\PlatformA\RELEASE_TOOLCHAIN --fdf PlatformA\PlatformA.fdf
+
+rem 2. 建立索引（只掃建置集）
+Run-CLI.bat index --platform PlatformA
+
+rem 3. 看統計與無法解析的項目
+Run-CLI.bat stats --platform PlatformA
+
+rem 4. 查詢（和 MCP 工具相同）
+Run-CLI.bat query callers --platform PlatformA node=SomeFunction depth=2
+Run-CLI.bat query find_entry --platform PlatformA "keywords=memory training fail"
+
+rem 5. 網頁
+Run-Web.bat
+```
+
+repo 裡有多份 edk2（例如好幾個 `edk2-xxx/MdePkg`）時，工具會自動選「實際有建置的 INF 最多」的那一份 DEC。
+判斷不了會出現警告，這時用 `--packages-path`（和 EDK2 的 `PACKAGES_PATH` 相同，`;` 分隔，可用相對 repo 的路徑）指定：
+
+```bat
+Run-CLI.bat platform-add --name PlatformA --repo C:\src\sample --build-dir ... --packages-path "Edk2\edk2-x;Edk2Platforms\edk2-platforms-x;." --yes
+```
+
+INF 的 `[Packages]` 用巨集寫 DEC 路徑（例如 `$(PLATFORM_PACKAGE)/PlatformPkg.dec`）時，巨集值依序取自環境變數、平台 DSC（預設用 FDF 旁的 .dsc，或用 `--dsc` 指定）、`--define NAME=VALUE`（可重複，和 `build -D` 一樣優先）。
+`stats` 出現「DEC 路徑的巨集沒有值」時，照 build 腳本的 `-D` 補上 `--define`：
+
+```bat
+Run-CLI.bat platform-add --name PlatformA ... --define "SILICON_PKG_DEC=Silicon/ChipPkg/SiPkg.dec" --yes
+```
+
+沒有 Build 輸出時，可用 `--inf-list <檔案>`：每行一個 INF（`Pkg/X/X.inf` 或 `Pkg/X/X.inf|X64`），或直接給 ai-index 的 `modules.md`（取 `Y`／`Y*` 的模組）。
+
+有 DEBUG build 的序列埠 log 時，可匯入實際的 dispatch 順序：
+
+```bat
+Run-CLI.bat import-bootlog --platform PlatformA C:\logs\boot.log
+```
+
+## 接到 OpenCode（MCP）
+
+```bat
+opencode mcp add --global
+```
+
+依提示選 local（stdio），指令填：
+
+```text
+<Dev-Toolbox>\tools\Code-Flow\Run-MCP.bat --platform PlatformA
+```
+
+或手動寫進設定（以下只是示意，欄位以 `opencode mcp add` 實際寫入的格式為準）：
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "code-flow": {
+        "type": "local",
+        "command": ["<Dev-Toolbox>\\tools\\Code-Flow\\Run-MCP.bat", "--platform", "PlatformA"],
+        "enabled": true
+      }
+    }
+  }
+}
+```
+
+搭配一份 code-flow skill（放到 `.opencode/skills/code-flow/`），讓 agent 依問題單照固定順序查：`find_entry` → `callers`／`callees`／`protocol_flow` → `read_code`。
+
+### MCP 工具
+
+| tool | 作用 |
+| --- | --- |
+| `find_entry` | 依問題單關鍵字（log 字串、錯誤訊息、裝置名稱、屬性 ID…）在建置集內找進入點，附開機流程位置；也搜資料表的列與數值 `#define` |
+| `resolve_module` | 模組名稱／INF／FILE_GUID → 這個平台實際建置的那一份，及其他副本數量 |
+| `get_node` | 節點詳細資料與進出連線（附 `檔案:行號` 與程式片段） |
+| `callers` / `callees` | 往上／往下追，包含 Protocol 成員呼叫、函式指標、notify callback、SMI handler |
+| `protocol_flow` | Protocol／PPI／GUID：誰 install、誰 locate、誰實作、通知誰、哪些模組 DEPEX 依賴 |
+| `trace` | 兩個函式之間的路徑 |
+| `boot_position` | 模組在 dispatch 順序的位置 |
+| `read_code` | 讀建置集內的原始碼（一次最多 200 行） |
+| `index_stats` | 索引統計、無法解析項目、警告 |
+
+## 連線的信心等級
+
+| 等級 | 意思 |
+| --- | --- |
+| `exact` | 直接呼叫，名稱只對到一個函式 |
+| `rule` | 由 EDK2 規則推得（Protocol 實作、callback 註冊、函式指標表…） |
+| `guess` | 名稱比對，有多個候選或只靠成員名稱，或呼叫位在判斷不了的 `#if` 分支裡；**要再看原始碼確認** |
+
+## 規則與限制
+
+- EDK2 標準規則在 `rules/edk2.json`。公司或專案自己的註冊 API 放本機規則檔，不要改 repo：`%LOCALAPPDATA%\DevToolbox\code-flow\rules\*.json`（所有平台）或 `platforms\<名稱>\rules.json`（單一平台），格式同 `edk2.json` 的 `calls`。同名規則以本機的為準，`stats` 的 `rules` 會列出用到哪些檔案。
+- C 掃描器不是編譯器：`#if 0`、`MDE_CPU_*`（依模組 arch）、`FixedPcdGet*`（依 AutoGen.h）和專案巨集（依每個 .c 實際 include 到的標頭，含覆寫標頭的搜尋順序；只有 `//#define` 或整個專案都沒定義的視為未定義；標頭用 include guard 去重、`#include MACRO` 會展開；有 build Makefile 時依它的 `INC` 順序找標頭（`$(WORKSPACE)` 用 repo 根目錄，找不到的再試 PACKAGES_PATH）；`#define A B` 會代入 B 的值；`.h` 本身當來源時不當成封閉世界，判斷不了的兩邊都收）。`#if` 裡的 `#include` 會先依已看到的定義判斷要不要收；主機 OS 巨集（`__unix__` 等）視為未定義。函式最外層必定成立的 `if (...) return;`（依 FixedAtBuild PCD 與巨集算得出來）之後的程式當成死碼判斷得出來的分支只收會編譯的那邊，其他條件編譯兩邊都收；被剪分支裡落單的括號會補回去，避免檔案失去平衡。巨集展開出來的呼叫看不到。
+- INF `[Sources]` 的 `| MSFT`／`| GCC` 依平台 toolchain 只收會編譯的那份（`RELEASE_CLANGPDB` 屬 GCC；可在 platform.json 設 `toolchainFamily` 覆寫）。
+- 組合語言（`.nasm`／`.asm`／`.S`）只收匯出的標籤（`global ASM_PFX(...)`、`PROC`）和裡面的 `call`／`jmp`，當成函式節點。
+- C++：`Class::Method` 保留類別名稱（`extern "C" {`、`namespace`、`class` 內的定義都會掃到）；`obj->Method()` 和類別方法內的非限定呼叫只在該類別的繼承鏈上找，不會連到無關類別或同名自由函式。
+- Protocol 實作表依 `.Member = Fn` 的名稱對應；照順序寫的初始化列表只有欄位數完全相符才用。巢狀成員 `X->A.B` 依完整路徑解析。綁定到 Protocol 的呼叫只找 install 該 GUID 的模組；萬用 stub、掛勾、只填少數成員的物件不當成實作；私有結構借用 Protocol 的成員型別、或整個嵌了一份 Protocol 時，只有該結構的物件真的交出去（install／PPI 描述符／回傳／`*Out = &Dev->PciIo`）才當成實作；呼叫端自己連結的實作優先。
+- 成員呼叫 `X->Member(...)` 找不到綁定的 Protocol 時，才用「哪裡把函式指派給 `.Member`」來猜；`X` 的宣告型別看得出來時，只接受同型別的指派（避免 Allocate、Free 這類同名成員亂連），否則記成 `member_type_mismatch`。
+- `gST->ConOut／ConIn／StdErr` 和 `gST->Console*Handle` 上的介面只連 console splitter 的實作；`mDevs[常數].Ptr->X ()` 只連寫進那個索引的物件。
+- PEI／SEC 與 DXE／SMM／BDS 之間不互連成員實作；不會被連結的函式庫函式裡的註冊，以及藏在「沒人 install 的 protocol」判斷式裡的註冊，都會移除；從未被設定的檔案層級指標（`STATIC`，或只有這個檔案用到的）不產生呼叫；跨行的 `#if … \` 條件會接起來求值，只在條件下定義的衍生巨集會依它的條件判斷。
+- `STATIC` 函式只連同一個 .c 的呼叫者；呼叫名稱是參數或區域變數（函式指標）時不連同名函式。
+- 資料表（有初始值的全域陣列／結構）會連 `uses_table`（哪些函式用到它）和 `table_fn`（表裡列了哪些函式）。
+- INF `[Sources]` 在 INF 旁邊找不到時，會依 PACKAGES_PATH 每個根目錄找同一個相對路徑；還是找不到會列在 warnings。
+- 預編譯的 `.lib`（INF 只有 `[Binaries] LIB|...`，或 `STATIC_LIBRARY_FILES` 裡沒有模組產出的 `.lib`）沒有原始碼，不在索引裡；`index` 的 warnings 會列出有哪些。
+- 不在索引範圍：DSC／FDF 本身（PCD 值只取自各模組的 AutoGen.h，`_PCD_VALUE_*` 也收在 `defines` 表）、ACPI、VFR／HFR、UNI、只有二進位的模組、函式型巨集展開出來的呼叫，以及執行時才決定的索引、handle 和欄位值。`calls` 邊代表程式碼裡的呼叫，不代表執行時一定會跑到。
+- 同名函式候選超過 `max_edges_per_name`（預設 5）時不連線，記到「無法解析」。
+- 每次 index 會寫一個新的 `flow-<時間>.db`，再把 `current.txt` 指過去，不會覆蓋正在被讀的檔案，所以重建時不用關掉網頁或 OpenCode。舊的資料庫沒人用時會在下次 index 刪掉；還被開著的會先留著。網頁和 MCP 每次查詢才開資料庫，查完就關。`index --finish` 只在最後一步（寫 `current.txt`）失敗、留下 `flow.db.tmp` 時才需要。
+- 資料庫超過 `max_db_mb`（預設 2048 MB）時停止並回報是哪個階段。兩個上限在 `%LOCALAPPDATA%\DevToolbox\code-flow\platforms\<名稱>\platform.json` 的 `limits`。
+
+## 測試
+
+```bat
+python -m unittest discover -s tests -v
+```
+
+`tests/sample/` 是假的 EDK2 結構（build Makefile 存成 `Makefile.txt`，測試時複製到暫存資料夾再改名）（含一個未建置的副本），用來確認不會連到副本、能透過 Protocol 找到 `InitializeCpu` 這類的間接呼叫。
+
+## 資料位置
+
+`%LOCALAPPDATA%\DevToolbox\code-flow\platforms\<名稱>\`：`platform.json`、`flow.db`、`bootlog.json`。repo 內不放任何公司內容。

@@ -1,0 +1,5 @@
+[FV.PEIFV]
+  INF  PlatformA/PlatPei/PlatPei.inf
+[FV.DXEFV]
+  INF  PlatformA/CpuDxe/CpuDxe.inf
+  INF  RuleOverride = UI PlatformA/TimerDxe/TimerDxe.inf

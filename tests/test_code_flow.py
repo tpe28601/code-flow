@@ -1,0 +1,1300 @@
+"""End-to-end tests on the fake EDK2 tree in tests/sample (standard library unittest).
+
+Run:  python -m unittest discover -s tests -v
+"""
+
+import http.client
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import defaultdict
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from code_flow import bootlog, cscan, edkparse, indexer as indexer_mod, platforms  # noqa: E402
+from code_flow.indexer import Indexer  # noqa: E402
+from code_flow.paths import ToolError  # noqa: E402
+from code_flow.query import Flow  # noqa: E402
+import mcp_server  # noqa: E402
+
+SAMPLE = ROOT / "tests" / "sample"
+
+
+def make_repo(target):
+    """Copy the sample tree; build Makefiles are stored as Makefile.txt in the repo."""
+    repo = target / "repo"
+    shutil.copytree(SAMPLE / "repo", repo)
+    for path in (repo / "_build").rglob("Makefile.txt"):
+        path.rename(path.with_name("Makefile"))
+    return repo
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.data = Path(cls.tmp.name) / "data"
+        repo = make_repo(Path(cls.tmp.name))
+        platforms.add(cls.data, "PlatformA", repo, "_build/PlatformA/DEBUG_SAMPLE", "PlatformA/PlatformA.fdf",
+                      packages_path="Override")
+        (cls.data / "rules").mkdir()
+        (cls.data / "rules" / "local.json").write_text(json.dumps({"calls": [
+            {"name": "RegisterSampleHandler", "edge": "notify", "guidArg": 0, "fnArg": 1}]}), encoding="utf-8")
+        record = platforms.get(cls.data, "PlatformA")
+        cls.indexer = Indexer(record, platforms.db_path(cls.data, "PlatformA"))
+        cls.meta = cls.indexer.run()
+        cls.flow = Flow(cls.data, "PlatformA")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.flow.close()
+        cls.tmp.cleanup()
+
+
+class ScannerTests(unittest.TestCase):
+    def test_comments_strings_and_if0_are_ignored(self):
+        result = cscan.scan('/* A(); */\n#if 0\nVOID Dead (VOID) { Hidden (); }\n#endif\n'
+                            'VOID Live (VOID)\n{\n  // B();\n  C ("D(");\n}\n')
+        self.assertEqual([f["name"] for f in result["functions"]], ["Live"])
+        self.assertEqual([c["name"] for c in result["functions"][0]["calls"]], ["C"])
+        self.assertEqual(result["functions"][0]["line"], 5)
+
+    def test_struct_members_and_initializer(self):
+        result = cscan.scan("typedef struct _P P;\nstruct _P { FN_A A; EFI_STATUS (EFIAPI *B)(VOID); };\n"
+                            "P mP = { FuncA, FuncB };\n")
+        self.assertEqual(result["structs"]["_P"], ["A", "B"])
+        self.assertEqual(result["aliases"]["P"], "_P")
+        self.assertEqual(result["globals"][0]["init"], ["FuncA", "FuncB"])
+
+
+class ScannerRound1Tests(unittest.TestCase):
+    """Cases from the first .map-based verification round."""
+
+    def test_unbalanced_parens_across_if_else(self):
+        src = ("VOID A (VOID)\n{\n#ifdef X\n  if (Check (a) &&\n#else\n  if (Check (b) &&\n#endif\n"
+               "      Ready ()) {\n    Bar ();\n  }\n}\nVOID B (VOID) { Baz (); }\n")
+        self.assertEqual([f["name"] for f in cscan.scan(src)["functions"]], ["A", "B"])
+
+    def test_extern_c_namespace_and_class_bodies_are_scanned(self):
+        src = ('extern "C" {\n#include <Uefi.h>\n}\nnamespace Ui {\nclass CButton : public CControl {\npublic:\n'
+               '  int Width () const { return W (); }\n  ~CButton () { }\n};\n}\n'
+               'EFI_STATUS CButton::SetProperty (UINT32 Id) { return Draw (); }\n'
+               'CButton::CButton (int a) : mW(a), mH(2) { Init (); }\nVOID Plain (VOID) { }\n')
+        names = [f["name"] for f in cscan.scan(src)["functions"]]
+        self.assertEqual(names, ["CButton::Width", "CButton::~CButton", "CButton::SetProperty", "CButton::CButton", "Plain"])
+
+    def test_comment_between_parameters_and_body(self):
+        src = "VOID\nFoo (\n  VOID\n  )\n/*\n  it's a { long } \"comment\"\n*/\n{\n  Bar ();\n}\nVOID Next (VOID) { }\n"
+        self.assertEqual([f["name"] for f in cscan.scan(src)["functions"]], ["Foo", "Next"])
+
+    def test_declared_types(self):
+        fn = cscan.scan("VOID F (IN SAMPLE_X *This, UINTN N)\n{\n  CButton  *Kbd;\n  Kbd->Show ();\n}\n")["functions"][0]
+        self.assertEqual((fn["vars"]["This"], fn["vars"]["Kbd"], fn["vars"]["N"]), ("SAMPLE_X", "CButton", "UINTN"))
+
+    def test_asm_exports(self):
+        nasm = "global ASM_PFX(CpuSleep)\nASM_PFX(CpuSleep):\n  call ASM_PFX(Helper)\n  ret\n"
+        masm = "AsmReadCr0 PROC\n  mov rax, cr0\n  ret\nAsmReadCr0 ENDP\n"
+        self.assertEqual([(f["name"], [c["name"] for c in f["calls"]]) for f in cscan.scan_asm(nasm)["functions"]],
+                         [("CpuSleep", ["Helper"])])
+        self.assertEqual([f["name"] for f in cscan.scan_asm(masm)["functions"]], ["AsmReadCr0"])
+
+
+class Round2Tests(unittest.TestCase):
+    """Cases from the second .map-based verification round (Round-3 acceptance list)."""
+
+    def test_struct_and_enum_parameters(self):
+        src = ("EFI_STATUS\nFooAccept (\n  IN SOCKET * pSocket,\n  IN struct sockaddr * pAddr,\n  IN OUT int * pLen\n  )\n"
+               "{\n  return EFI_SUCCESS;\n}\nVOID SetMode (IN enum Bar Mode) { Apply (Mode); }\n"
+               "struct sockaddr { int a; };\n")
+        result = cscan.scan(src)
+        self.assertEqual([f["name"] for f in result["functions"]], ["FooAccept", "SetMode"])
+        self.assertIn("sockaddr", result["structs"])
+
+    def test_brace_opened_in_if_branch_closes_after_endif(self):
+        src = ("EFI_STATUS FuncA (IN UINTN A) {\n  if (A == 1) { DoX (); }\n#if FIX == 1\n  if (A == 2) {\n"
+               "    DoY ();\n#endif\n  if (A == 3) { DoZ (); }\n  return EFI_SUCCESS;\n}\n"
+               "EFI_STATUS FuncB (VOID) { return EFI_SUCCESS; }\n")
+        self.assertEqual([f["name"] for f in cscan.scan(src)["functions"]], ["FuncA", "FuncB"])
+
+    def test_dead_branches_from_cpu_arch_and_fixed_pcd(self):
+        known = {"MDE_CPU_X64": 1, "undefined": {"MDE_CPU_ARM", "MDE_CPU_AARCH64"}, "pcd": {"PcdShadowOpt": 0}}
+        src = ("VOID Reg (VOID)\n{\n#ifdef MDE_CPU_X64\n  RegisterX64 ();\n#else\n  RegisterArm ();\n#endif\n"
+               "#if FixedPcdGetBool (PcdShadowOpt) == 1\n  LocateShadow ();\n#endif\n"
+               "#if FixedPcdGetBool (PcdUnknown) == 1\n  KeepMe ();\n#endif\n}\n")
+        calls = [c["name"] for c in cscan.scan(src, known)["functions"][0]["calls"]]
+        self.assertEqual(calls, ["RegisterX64", "KeepMe"])
+        unknown = [c["name"] for c in cscan.scan(src)["functions"][0]["calls"]]
+        self.assertIn("RegisterArm", unknown)  # no arch known: both branches stay
+
+    def test_autogen_pcd_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "DEBUG").mkdir()
+            (Path(tmp) / "DEBUG" / "AutoGen.h").write_text(
+                "#define _PCD_VALUE_PcdShadowOpt  ((BOOLEAN)0U)\n#define _PCD_VALUE_PcdOn TRUE\n"
+                "#define _PCD_VALUE_PcdSize  0x1000U\n", encoding="utf-8")
+            self.assertEqual(indexer_mod.autogen_pcds(tmp), {"PcdShadowOpt": 0, "PcdOn": 1, "PcdSize": 0x1000})
+            known = indexer_mod.known_macros({"arch": "X64", "buildDir": tmp})
+            self.assertEqual(known["MDE_CPU_X64"], 1)
+            self.assertIn("MDE_CPU_ARM", known["undefined"])
+
+    def test_toolchain_family_filters_inf_sources(self):
+        fam = indexer_mod.toolchain_families
+        self.assertIn("GCC", fam({"buildDir": "Build/Plat/RELEASE_CLANGPDB"}))
+        self.assertIn("MSFT", fam({"buildDir": "Build/Plat/DEBUG_VS2019"}))
+        self.assertEqual(fam({"buildDir": "Build/Plat/DEBUG_SAMPLE"}), set())
+        self.assertEqual(fam({"toolchainFamily": "MSFT"}), {"MSFT"})
+        with tempfile.TemporaryDirectory() as tmp:
+            inf = Path(tmp) / "IoLib.inf"
+            inf.write_text("[Defines]\n  BASE_NAME = IoLib\n[Sources]\n  IoLib.c\n  IoLibMsc.c | MSFT\n"
+                           "  IoLibGcc.c | GCC\n[Binaries.X64]\n  LIB|OpensslFullX64.lib\n", encoding="utf-8")
+            info = edkparse.parse_inf(inf, "X64", {"GCC", "CLANGPDB"})
+            self.assertEqual([p.name for p in info["sources"]], ["IoLib.c", "IoLibGcc.c"])
+            self.assertEqual(info["skippedSources"], ["IoLibMsc.c"])
+            self.assertEqual(info["binaries"], ["LIB|OpensslFullX64.lib"])
+            everything = edkparse.parse_inf(inf, "X64")
+            self.assertEqual(len(everything["sources"]), 3)
+
+    def test_prebuilt_lib_copied_into_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "Pkg" / "Drv").mkdir(parents=True)
+            (repo / "Pkg" / "Drv" / "Drv.inf").write_text("[Defines]\n  BASE_NAME = Drv\n", encoding="utf-8")
+            mod = repo / "Build" / "X64" / "Pkg" / "Drv" / "Drv"
+            mod.mkdir(parents=True)
+            (mod / "GNUmakefile").write_text(
+                f"MODULE_FILE = Drv.inf\nMODULE_DIR = {repo / 'Pkg' / 'Drv'}\nMODULE_RELATIVE_DIR = Pkg/Drv\n"
+                "ARCH = X64\nMODULE_NAME = Drv\nSTATIC_LIBRARY_FILES =  \\\n"
+                "    $(BIN_DIR)/BinPkg/Openssl/1.0/RELEASE/OpensslFull/OUTPUT/OpensslFullX64.lib\n", encoding="utf-8")
+            from code_flow import sources
+            records = sources.from_build_dir(repo / "Build", sources.InfFinder(repo, []), [])
+            self.assertEqual(records[0]["prebuilt"], ["OpensslFullX64.lib"])
+            self.assertEqual(records[0]["libs"], [])
+
+
+class Round3Tests(unittest.TestCase):
+    def test_pruning_never_unbalances_the_file(self):
+        known = {"MDE_CPU_X64": 1, "undefined": {"MDE_CPU_AARCH64"}, "pcd": {}}
+        src = ('EFI_STATUS First (VOID) { return EFI_SUCCESS; }\n'
+               'LOG ((EFI_D_ERROR, "Foo() - Status = %r\\n",\n#if defined (MDE_CPU_AARCH64)\n  Status));\n'
+               "  RegisterArm (ArmHandler);\n#endif\n"
+               "EFI_STATUS FuncA (VOID) { return EFI_SUCCESS; }\nEFI_STATUS LiveAfter (VOID) { Live (); return EFI_SUCCESS; }\n"
+               "VOID Reg (VOID)\n{\n#if defined (MDE_CPU_AARCH64)\n  RegisterArm (ArmHandler);\n#endif\n}\n")
+        result = cscan.scan(src, known)
+        self.assertEqual([(f["name"], [c["name"] for c in f["calls"]]) for f in result["functions"]],
+                         [("First", []), ("FuncA", []), ("LiveAfter", ["Live"]), ("Reg", [])])
+        self.assertTrue(result.get("pruneRestored"))
+        self.assertNotIn("pruneFallback", result)   # dead branches stay pruned
+
+    def test_stray_paren_at_file_level(self):
+        src = "STATIC UINTN mX = SIZE ((A);\nEFI_STATUS FuncA (VOID) { return EFI_SUCCESS; }\nVOID B (VOID) { }\n"
+        self.assertEqual([f["name"] for f in cscan.scan(src)["functions"]], ["FuncA", "B"])
+
+    def test_class_fields_are_recorded(self):
+        result = cscan.scan("class CPage : public CFrame {\n  CInput  *mSpin;\n  CFont   mValue;\n};\n")
+        self.assertEqual(result["classFields"], {"CPage": {"mSpin": "CInput", "mValue": "CFont"}})
+
+
+class LibraryInstanceTests(unittest.TestCase):
+    def test_link_list_picks_the_exact_library_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            lib_dir = repo / "MdePkg" / "Library" / "PathLib"
+            lib_dir.mkdir(parents=True)
+            for inf in ("PathLib.inf", "PathLibBase.inf"):
+                (lib_dir / inf).write_text("[Defines]\n  BASE_NAME = PathLib\n  LIBRARY_CLASS = PathLib\n", encoding="utf-8")
+            (repo / "Drv").mkdir()
+            (repo / "Drv" / "Drv.inf").write_text("[Defines]\n  BASE_NAME = Drv\n", encoding="utf-8")
+            arch = repo / "Build" / "X64"
+
+            def module(folder, inf_dir, inf, name):
+                d = arch / folder
+                d.mkdir(parents=True)
+                (d / "GNUmakefile").write_text(f"MODULE_FILE = {inf}\nMODULE_DIR = {inf_dir}\nARCH = X64\n"
+                                               f"MODULE_NAME = {name}\n", encoding="utf-8")
+                return d
+            module("MdePkg/Library/PathLib/PathLibBase", lib_dir, "PathLibBase.inf", "PathLib")
+            module("MdePkg/Library/PathLib/PathLib", lib_dir, "PathLib.inf", "PathLib")
+            drv = module("Drv/Drv", repo / "Drv", "Drv.inf", "Drv")
+            (drv / "OUTPUT").mkdir()
+            (drv / "OUTPUT" / "static_library_files.lst").write_text(
+                str(arch / "MdePkg/Library/PathLib/PathLib/OUTPUT/PathLib.lib") + "\n", encoding="utf-8")
+            from code_flow import sources
+            records = sources.from_build_dir(repo / "Build", sources.InfFinder(repo, []), [])
+            consumer = next(r for r in records if r["inf"].name == "Drv.inf")
+            self.assertEqual([r["inf"].name for r in consumer["libs"]], ["PathLib.inf"])
+
+
+    def test_makefile_inc_uses_workspace_from_the_environment(self):
+        # Real AutoGen GNUmakefile shape: WORKSPACE is not defined in it, INC is a long `\\` continuation.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for d in ("Drv", "Vendor/Include", "MdePkg/Include", "Other/Edk2/OemPkg/Include"):
+                (repo / d).mkdir(parents=True)
+            (repo / "Drv" / "Drv.inf").write_text("[Defines]\n  BASE_NAME = Drv\n", encoding="utf-8")
+            out = repo / "Build" / "X64" / "Drv" / "Drv"
+            (out / "DEBUG").mkdir(parents=True)
+            (out / "GNUmakefile").write_text(
+                "MODULE_NAME = Drv\nMODULE_FILE = Drv.inf\nMODULE_DIR = $(WORKSPACE)\\Drv\nARCH = X64\n"
+                f"DEBUG_DIR = {out / 'DEBUG'}\n"
+                "INC =  \\\n    -I$(WORKSPACE)\\Drv \\\n    -I$(DEBUG_DIR) \\\n    -I$(WORKSPACE)\\Vendor\\Include \\\n"
+                "    -I$(WORKSPACE)\\MdePkg\\Include \\\n    -I$(WORKSPACE)\\Edk2\\OemPkg\\Include \\\n"
+                "    -I$(WORKSPACE)\\Gone\\Include\n", encoding="utf-8")
+            from code_flow import sources
+            records = sources.from_build_dir(repo / "Build", sources.InfFinder(repo, ["Other"]), [])
+            rec = records[0]
+            self.assertEqual(rec["makeIncTotal"], 6)
+            self.assertEqual([str(p.relative_to(repo)).replace("\\", "/") for p in rec["makeInc"]],
+                             ["Drv", "Build/X64/Drv/Drv/DEBUG", "Vendor/Include", "MdePkg/Include",
+                              "Other/Edk2/OemPkg/Include"])
+
+
+class ProjectDefineTests(unittest.TestCase):
+    def test_define_facts(self):
+        facts = {}
+        indexer_mod.scan_defines("#ifndef GUARD_H\n#define GUARD_H\n//#define OFF_FEATURE\n#define ABI 0\n"
+                                 "#define ON\n#ifdef X\n#define ONLY_IF_X 1\n#endif\n#ifndef LEVEL\n#define LEVEL (2U)\n"
+                                 "#endif\n#undef GONE\n#define FN(a) a\n#endif\n", facts)
+        self.assertTrue(facts["GUARD_H"]["poison"])
+        self.assertTrue(facts["OFF_FEATURE"]["commented"])
+        self.assertEqual((facts["ABI"]["values"], facts["ON"]["values"], facts["LEVEL"]["values"]), ({0}, {1}, {2}))
+        self.assertTrue(facts["ONLY_IF_X"]["poison"] and facts["GONE"]["poison"])
+        self.assertEqual(facts["FN"]["values"], {None})   # function-like: defined, no value
+        local = {}
+        indexer_mod.scan_defines("#define LOCAL_ONLY 1\n", local, header=False)
+        self.assertTrue(local["LOCAL_ONLY"]["poison"])
+
+    def test_translation_unit_sees_only_its_includes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d in ("Mod", "Override/Include/lib", "Upstream/Include/lib", "Other"):
+                (root / d).mkdir(parents=True)
+            (root / "Override/Include/lib/config.h").write_text(
+                "#define PSK_CAP 0\n//#define PAD_ZEROS\n//#define PAD_LEN\n", encoding="utf-8")
+            (root / "Upstream/Include/lib/config.h").write_text(
+                "#define PSK_CAP 1\n#define PAD_ZEROS\n", encoding="utf-8")
+            (root / "Other/Platform.h").write_text("#define PLATFORM_LIST 1\n", encoding="utf-8")
+            src = root / "Mod/Use.c"
+            text = ("#include <lib/config.h>\nVOID F (VOID)\n{\n#if PSK_CAP\n  Psk ();\n#endif\n"
+                    "#if PAD_ZEROS\n  Pad ();\n#endif\n#ifdef PLATFORM_LIST\n  List ();\n#endif\n"
+                    "#if (defined (NEVER_DEFINED) && (NEVER_DEFINED))\n  Never ();\n#endif\n  Live ();\n}\n")
+            src.write_text(text, encoding="utf-8")
+            ix = Indexer.__new__(Indexer)
+            ix.stats, ix._headers, ix._include_hits = defaultdict(int), {}, {}
+            ix._project_macros = ({"PLATFORM_LIST": 1, "PAD_ZEROS": 1}, set())
+            rec = {"inf": root / "Mod/Use.inf", "makefile": "GNUmakefile", "flagDefines": {},
+                   "incDirs": [root / "Mod", root / "Override/Include", root / "Upstream/Include"],
+                   "known": {"MDE_CPU_X64": 1, "undefined": set(), "pcd": {}}}
+            fn = cscan.scan(text, ix.tu_known(rec, src, text))["functions"][0]
+            self.assertEqual([c["name"] for c in fn["calls"]], ["Live"])
+            rec["incDirs"] = [root / "Mod", root / "Upstream/Include", root / "Override/Include"]
+            ix._headers.clear()
+            fn = cscan.scan(text, ix.tu_known(rec, src, text))["functions"][0]
+            self.assertEqual([c["name"] for c in fn["calls"]], ["Psk", "Pad", "Live"])
+
+    def test_missing_header_behind_if_keeps_closure_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Mod").mkdir()
+            (root / "Mod/Have.h").write_text("#define HAVE 1\n", encoding="utf-8")
+            src = root / "Mod/Use.c"
+            ix = Indexer.__new__(Indexer)
+            ix.stats, ix._headers, ix._include_hits = defaultdict(int), {}, {}
+            ix._missing_headers = indexer_mod.Counter()
+            rec = {"inf": root / "Mod/Use.inf", "incDirs": [root / "Mod"]}
+            text = '#include "Have.h"\n#ifdef OTHER_SOC\n#include "OtherSoc.h"\n#endif\n'
+            _, complete, reasons = ix.tu_closure(rec, src, text)
+            self.assertTrue(complete)
+            self.assertIn("cond_missing_ignored", reasons)
+            ix._headers.clear()
+            _, complete, reasons = ix.tu_closure(rec, src, text + '#include "Gone.h"\n')
+            self.assertFalse(complete)
+            self.assertEqual(reasons, {"cond_missing_ignored", "not_found"})
+            self.assertEqual(ix._missing_headers["Gone.h"], 1)
+            _, complete, reasons = ix.tu_closure(rec, root / "Mod/Have.h", None)
+            self.assertIn("header_source", reasons)
+
+    def test_macro_defined_as_another_macro_is_evaluated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Mod").mkdir()
+            (root / "Mod/Data.h").write_text("#define MODE_LOCAL 1\n#define MODE_REMOTE 0\n#define WORK_MODE MODE_REMOTE\n"
+                                             "#define BOTH (MODE_LOCAL | 2)\n", encoding="utf-8")
+            src = root / "Mod/Use.c"
+            text = ('#include "Data.h"\nVOID F (VOID)\n{\n#if WORK_MODE == MODE_LOCAL\n  Emulate ();\n#endif\n'
+                    "#if BOTH == 3\n  Both ();\n#endif\n#ifdef SOMETHING_UNKNOWN_X\n  Maybe ();\n#endif\n  Live ();\n}\n")
+            src.write_text(text, encoding="utf-8")
+            ix = Indexer.__new__(Indexer)
+            ix.stats, ix._headers, ix._include_hits = defaultdict(int), {}, {}
+            ix._project_macros = ({}, set())
+            ix._project_seen = {"SOMETHING_UNKNOWN_X"}
+            rec = {"inf": root / "Mod/Use.inf", "makefile": "", "flagDefines": {}, "incDirs": [root / "Mod"],
+                   "known": {"MDE_CPU_X64": 1, "undefined": set(), "pcd": {}}}
+            fn = cscan.scan(text, ix.tu_known(rec, src, text))["functions"][0]
+            self.assertEqual([(c["name"], bool(c.get("undecided"))) for c in fn["calls"]],
+                             [("Both", False), ("Maybe", True), ("Live", False)])
+
+    def test_early_return_on_a_built_pcd_value_kills_the_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Mod").mkdir()
+            (root / "Mod/Profile.h").write_text("#define BIT1 0x2\n#define IS_PROFILE_ENABLED "
+                                                "((PcdGet8 (PcdProfileMask) & BIT1) != 0)\n", encoding="utf-8")
+            src = root / "Mod/Use.c"
+            text = ('#include "Profile.h"\nVOID Reg (VOID)\n{\n  if (!IS_PROFILE_ENABLED) {\n    return;\n  }\n'
+                    "  SmiHandlerRegister (Handler, &gProfileGuid, &H);\n}\n"
+                    "VOID Other (VOID)\n{\n  if (!IS_PROFILE_ENABLED) {\n    Log ();\n  }\n  Keep ();\n}\n")
+            src.write_text(text, encoding="utf-8")
+            ix = Indexer.__new__(Indexer)
+            ix.stats, ix._headers, ix._include_hits = defaultdict(int), {}, {}
+            ix._project_macros = ({}, set())
+            rec = {"inf": root / "Mod/Use.inf", "makefile": "", "flagDefines": {}, "incDirs": [root / "Mod"],
+                   "known": {"MDE_CPU_X64": 1, "undefined": set(), "pcd": {"PcdProfileMask": 0}}}
+            fns = cscan.scan(text, ix.tu_known(rec, src, text))["functions"]
+            self.assertEqual([c["name"] for c in fns[0]["calls"]], [])
+            self.assertEqual([c["name"] for c in fns[1]["calls"]], ["Log", "Keep"])
+            rec["known"]["pcd"] = {"PcdProfileMask": 2}
+            ix._headers.clear()
+            fns = cscan.scan(text, ix.tu_known(rec, src, text))["functions"]
+            self.assertEqual([c["name"] for c in fns[0]["calls"]], ["SmiHandlerRegister"])
+
+    def test_config_header_chosen_by_an_if_decides_feature_switches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Mod").mkdir()
+            (root / "Mod/build_info.h").write_text(
+                "#ifndef BUILD_INFO_H\n#define BUILD_INFO_H\n#if !defined(LIB_CONFIG_FILE)\n#include \"default_config.h\"\n"
+                "#else\n#include LIB_CONFIG_FILE\n#endif\n#endif\n", encoding="utf-8")
+            (root / "Mod/default_config.h").write_text("#define LIB_HASH_A_C\n#define LIB_HASH_B_C\n", encoding="utf-8")
+            (root / "Mod/platform_config.h").write_text("#define LIB_HASH_B_C\n//#define LIB_HASH_A_C\n", encoding="utf-8")
+            src = root / "Mod/md.c"
+            text = ('#include "build_info.h"\nVOID F (VOID)\n{\n#if defined(LIB_HASH_A_C)\n  HashA ();\n#endif\n'
+                    "#if defined(LIB_HASH_B_C)\n  HashB ();\n#endif\n#if defined(__unix__)\n  Posix ();\n#else\n  Fallback ();\n#endif\n}\n")
+            src.write_text(text, encoding="utf-8")
+
+            def calls(flags, raw):
+                ix = Indexer.__new__(Indexer)
+                ix.stats, ix._headers, ix._include_hits = defaultdict(int), {}, {}
+                ix._missing_headers = indexer_mod.Counter()
+                ix._project_macros = ({}, set())
+                ix._project_seen = {"LIB_HASH_A_C", "LIB_HASH_B_C", "LIB_CONFIG_FILE"}
+                rec = {"inf": root / "Mod/Lib.inf", "makefile": "GNUmakefile", "flagDefines": flags, "flagRaw": raw,
+                       "incDirs": [root / "Mod"], "known": {"MDE_CPU_X64": 1, "undefined": set(), "pcd": {}}}
+                fn = cscan.scan(text, ix.tu_known(rec, src, text))["functions"][0]
+                return [(c["name"], bool(c.get("undecided"))) for c in fn["calls"]]
+            self.assertEqual(calls({}, {}), [("HashA", False), ("HashB", False), ("Fallback", False)])
+            self.assertEqual(calls({"LIB_CONFIG_FILE": None}, {"LIB_CONFIG_FILE": '"platform_config.h"'}),
+                             [("HashB", False), ("Fallback", False)])
+
+    def test_derived_macro_follows_its_conditions_and_multiline_if(self):
+        # #68: CAN_HASH_A is defined only where its source switch is; #50: `#if A || \\` over two lines.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Mod").mkdir()
+            (root / "Mod/config.h").write_text("//#define LIB_HASH_A_C\n//#define LIB_FAST_A\n//#define LIB_FAST_B\n"
+                                               "#include \"adjust.h\"\n", encoding="utf-8")
+            (root / "Mod/adjust.h").write_text(
+                "#if defined(LIB_HASH_A_C)\n#define LIB_CAN_HASH_A\n#endif\n"
+                "#if defined(LIB_NEED_A) && \\\n    defined(LIB_HASH_A_C)\n#define LIB_CAN_HASH_A\n#endif\n", encoding="utf-8")
+            src = root / "Mod/md.c"
+            text = ('#include "config.h"\nVOID F (VOID)\n{\n#if defined(LIB_CAN_HASH_A)\n  HashA ();\n#endif\n'
+                    "#if defined(LIB_FAST_A) || \\\n    defined(LIB_FAST_B)\n  Neon ();\n#endif\n  Plain ();\n}\n")
+            src.write_text(text, encoding="utf-8")
+            ix, rec = self.make_tu(root, ["Mod"], seen={"LIB_HASH_A_C", "LIB_NEED_A", "LIB_FAST_A", "LIB_FAST_B"})
+            ix._missing_headers = indexer_mod.Counter()
+            self.assertEqual(self.calls_of(ix, rec, src, text), ["Plain"])
+            (root / "Mod/config.h").write_text("#define LIB_HASH_A_C\n#include \"adjust.h\"\n", encoding="utf-8")
+            ix, rec = self.make_tu(root, ["Mod"], seen={"LIB_HASH_A_C", "LIB_NEED_A"})
+            ix._missing_headers = indexer_mod.Counter()
+            self.assertEqual(self.calls_of(ix, rec, src, text)[0], "HashA")
+
+    def test_multiline_pcd_condition_prunes_the_else(self):
+        # #71: AutoGen.h values reach `#if FixedPcdGetBool (A) || \\ FixedPcdGetBool (B)`; one true side is enough.
+        known = {"MDE_CPU_X64": 1, "undefined": set(), "pcd": {"PcdFamilyE": 1}}
+        text = ("VOID F (VOID)\n{\n#if FixedPcdGetBool (PcdFamilyA) || \\\n    FixedPcdGetBool (PcdFamilyE)\n"
+                "  New ();\n#else\n  Old ();\n#endif\n}\n")
+        calls = cscan.scan(text, known)["functions"][0]["calls"]
+        self.assertEqual([(c["name"], bool(c.get("undecided"))) for c in calls], [("New", False)])
+        self.assertIsNone(cscan.evaluate("FixedPcdGetBool (PcdFamilyA) && defined(X)", known))
+        self.assertIs(cscan.evaluate("FixedPcdGetBool (PcdFamilyA) && 0", known), False)
+
+    def make_tu(self, root, inc_dirs, seen=()):
+        ix = Indexer.__new__(Indexer)
+        ix.stats, ix._headers, ix._include_hits = defaultdict(int), {}, {}
+        ix._project_macros, ix._project_seen = ({}, set()), set(seen)
+        rec = {"inf": root / "Mod/Use.inf", "makefile": "GNUmakefile", "flagDefines": {}, "flagRaw": {},
+               "incDirs": [root / d for d in inc_dirs], "known": {"MDE_CPU_X64": 1, "undefined": set(), "pcd": {}}}
+        return ix, rec
+
+    def calls_of(self, ix, rec, src, text):
+        return [c["name"] for c in cscan.scan(text, ix.tu_known(rec, src, text))["functions"][0]["calls"]]
+
+    def test_header_source_is_not_a_closed_world(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Mod").mkdir()
+            (root / "Mod/lib.h").write_text("#define FEATURE_INLINE 0\n", encoding="utf-8")
+            (root / "Mod/lib.h.in").write_text("#cmakedefine FEATURE_INLINE\n", encoding="utf-8")
+            src = root / "Mod/crc.h"
+            text = "VOID Crc (VOID)\n{\n#if !defined (FEATURE_INLINE)\n  Inline ();\n#else\n  Table ();\n#endif\n}\n"
+            src.write_text(text, encoding="utf-8")
+            ix, rec = self.make_tu(root, ["Mod"], seen={"FEATURE_INLINE"})
+            # crc.h does not include lib.h itself; whoever includes crc.h decides. Keep both branches.
+            self.assertEqual(self.calls_of(ix, rec, src, text), ["Inline", "Table"])
+
+    def test_second_copy_with_same_guard_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d in ("Mod", "Override/library", "Upstream/library"):
+                (root / d).mkdir(parents=True)
+            (root / "Override/library/config.h").write_text(
+                "#ifndef CONFIG_H\n#define CONFIG_H\n#define PSK_CAP 0\n#endif\n", encoding="utf-8")
+            (root / "Upstream/library/config.h").write_text(
+                "#ifndef CONFIG_H\n#define CONFIG_H\n#define PSK_CAP 1\n#endif\n", encoding="utf-8")
+            (root / "Upstream/library/internal.h").write_text('#include "config.h"\n', encoding="utf-8")
+            src = root / "Mod/Use.c"
+            text = ("#include <library/config.h>\n#include <library/internal.h>\n"
+                    "VOID F (VOID)\n{\n#if PSK_CAP\n  Psk ();\n#endif\n  Live ();\n}\n")
+            src.write_text(text, encoding="utf-8")
+            ix, rec = self.make_tu(root, ["Mod", "Override", "Upstream"])
+            self.assertEqual(self.calls_of(ix, rec, src, text), ["Live"])
+
+    def test_computed_include_and_names_defined_nowhere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d in ("Mod", "Inc/cfg"):
+                (root / d).mkdir(parents=True)
+            (root / "Inc/cfg/active.h").write_text("// #define ALG_A\n#define ALG_B\n", encoding="utf-8")
+            src = root / "Mod/Use.c"
+            text = ("#include CONFIG_FILE\n#include SOMETHING_ELSE\nVOID F (VOID)\n{\n#ifdef ALG_A\n  AlgA ();\n#endif\n"
+                    "#ifdef ALG_B\n  AlgB ();\n#endif\n#if (defined (NOWHERE) && (NOWHERE))\n  Never ();\n#endif\n"
+                    "#ifdef SOMEWHERE_ELSE\n  Maybe ();\n#endif\n}\n")
+            src.write_text(text, encoding="utf-8")
+            ix, rec = self.make_tu(root, ["Mod", "Inc"], seen={"ALG_A", "SOMEWHERE_ELSE"})
+            rec["flagRaw"]["CONFIG_FILE"] = '\\"cfg/active.h\\"'
+            # the closure is open (SOMETHING_ELSE), yet: ALG_A only commented in the config actually
+            # included, NOWHERE defined nowhere at all; SOMEWHERE_ELSE exists elsewhere, so it stays unknown.
+            self.assertEqual(self.calls_of(ix, rec, src, text), ["AlgB", "Maybe"])
+
+    def test_evaluate_with_defined_names(self):
+        known = {"ABI": 0, "defined": {"ALT"}, "undefined": {"OFF"}, "pcd": {}}
+        self.assertFalse(cscan.evaluate("ABI == 1", known))
+        self.assertFalse(cscan.evaluate("defined(HAVE) && !defined(ALT)", {**known, "HAVE": 1}))
+        self.assertFalse(cscan.evaluate("defined (OFF)", known))
+        self.assertIsNone(cscan.evaluate("ALT == 1", known))   # defined, value unknown
+        self.assertIsNone(cscan.evaluate("defined(OTHER)", known))
+
+
+class MemberResolutionTests(unittest.TestCase):
+    """Protocol member resolution on hand-made tables (no repo needed)."""
+
+    FNS = {"BusPoll": "bus", "BusPciRead": "bus", "BusPciWrite": "bus", "BusGetLoc": "bus", "CatchAllStub": "stub",
+           "OtherPciRead": "other", "PropSet": "prop", "StoreSet": "store", "PeiGetBase": "peilib",
+           "DxeGetBase": "dxelib", "ConReset": "con", "ConSetMode": "con", "DummySetMode": "boot",
+           "Caller": "user", "PeiCaller": "peim", "ConCaller": "con", "SetStyle": "ui", "CppCaller": "ui",
+           "OtherPciRead": "other"}
+
+    def make(self):
+        ix = Indexer.__new__(Indexer)
+        ix.stats, ix.aliases, ix.limit_names = defaultdict(int), {}, 8
+        ix.structs = {"FAN_PROTOCOL": ["Install", "GetFanCurrentState", "GetFirmwareInfo"],
+                      "PCI_IO": ["PollMem", "Pci", "GetLocation", "Attributes"], "PCI_ACCESS": ["Read", "Write"],
+                      "PROPERTY": ["SetProperty"], "CALLBACKS": ["GetBase"], "TEXT_OUT": ["Reset", "SetMode"],
+                      "CON_PRIVATE": ["Signature", "TextOut"], "STYLE_OPS": ["SetStyle"]}
+        ix.member_types = {"PCI_IO": {"Pci": "PCI_ACCESS"}, "CON_PRIVATE": {"TextOut": "TEXT_OUT"}}
+        ix.modules = {m: {"phase": ph, "libIds": libs} for m, ph, libs in [
+            ("bus", "DXE", []), ("stub", "DXE", []), ("other", "DXE", []), ("prop", "DXE", []), ("store", "DXE", []),
+            ("peilib", "", []), ("dxelib", "", []), ("peim", "PEI", ["peilib"]), ("dxedrv", "DXE", ["dxelib"]),
+            ("con", "DXE", []), ("boot", "BDS", []), ("user", "DXE", []), ("ui", "DXE", [])]}
+        ix.fn_info = {n: {"name": n, "module": m, "file": f"{m}.c", "vars": {}, "line": 1, "end": 3, "calls": []}
+                      for n, m in self.FNS.items()}
+        ix.raw_lines = {"boot.c": ["VOID DummySetMode (VOID) {", "  mSaved = mOriginalConOut->SetMode;",
+                                   "  mOriginalConOut->SetMode = DummySetMode;"]}
+        ix.ptr_origins = defaultdict(set)
+        ix.fn_info["CppCaller"].update(name="CPage::Build", file="ui.cpp")
+        ix.resolve = lambda module, name, file=None: ([name], "exact") if name in self.FNS else ([], "")
+        ix.globals = defaultdict(dict, {
+            "bus": {"mPciIoTemplate": {"type": "PCI_IO", "init": ["BusPoll", ["BusPciRead", "BusPciWrite"], "BusGetLoc", "NULL"],
+                                       "file": "bus.c", "line": 1}},
+            "prop": {"mProperty": {"type": "PROPERTY", "init": ["PropSet"], "file": "prop.c", "line": 1}},
+            "store": {"mStore": {"type": "PROPERTY", "init": ["StoreSet"], "file": "store.c", "line": 1}},
+            "con": {"mConOut": {"type": "CON_PRIVATE", "init": ["1", ["ConReset", "ConSetMode"]], "file": "con.c", "line": 1}},
+        })
+        ix.service_roots = {"gBS", "gST"}
+        ix.bindings = defaultdict(lambda: defaultdict(set))
+        ix.bindings["user"]["PciIo"] = {"gPciIoGuid"}
+        ix.bindings["user"]["mProp"] = {"gPropGuid"}
+        ix.instances = {"gPciIoGuid": {("bus", "PciIo"), ("stub", "mStubPciIo")}, "gPropGuid": {("prop", "mProperty")},
+                        "gStoreGuid": {("store", "mStore")}}
+        ix.file_vars = {"stub.c": {"mStubPciIo": "PCI_IO"}, "other.c": {"mOther": "PCI_IO"}}
+        ix.class_bases, ix.class_fields, ix.fp_assigns = {}, {}, {}
+        stub_assigns = [("mStubPciIo", m) for m in ("GetLocation", "Attributes", "PollMem")] + [("mStubPciIo.Pci", "Read")]
+        ix.member_assigns = [("CatchAllStub", "stub", "stub.c", t, m, "CatchAllStub") for t, m in stub_assigns]
+        ix.member_assigns += [("OtherPciRead", "other", "other.c", "mOther.Pci", "Read", "OtherPciRead"),
+                              ("PeiGetBase", "peilib", "peilib.c", "Cb", "GetBase", "PeiGetBase"),
+                              ("DxeGetBase", "dxelib", "dxelib.c", "Cb", "GetBase", "DxeGetBase"),
+                              ("DummySetMode", "boot", "boot.c", "mOriginalConOut", "SetMode", "DummySetMode"),
+                              ("SetStyle", "ui", "ui.c", "mOps", "SetStyle", "SetStyle")]
+        for fn in ("PeiGetBase", "DxeGetBase"):
+            ix.fn_info[fn]["vars"] = {"Cb": "CALLBACKS"}
+        ix.file_vars.update({"boot.c": {"mOriginalConOut": "TEXT_OUT"}, "ui.c": {"mOps": "STYLE_OPS"}})
+        ix.build_providers()
+        return ix
+
+    def test_initializer_rows_map_by_name_or_matching_count(self):
+        ix = self.make()
+        ix.stats.clear()
+        self.assertEqual(ix.init_map("FAN_PROTOCOL", ["FanInstallCheck", "GetFanCurrentState", "GetFirmwareInfo"])
+                         ["GetFanCurrentState"], "GetFanCurrentState")
+        # One field short (say, under #ifdef): never shift every member onto its neighbour.
+        self.assertEqual(ix.init_map("FAN_PROTOCOL", ["GetFanCurrentState", "GetFirmwareInfo"]), {})
+        self.assertEqual(ix.stats["members.init_count_mismatch"], 1)
+        designated = ix.init_map("FAN_PROTOCOL", [".GetFirmwareInfo = FwInfo", ".Install = FanInstallCheck"])
+        self.assertEqual(designated, {"GetFirmwareInfo": "FwInfo", "Install": "FanInstallCheck"})
+
+    def bound(self, ix, chain, member, op="->", ops=None):
+        ops = ops if ops is not None else ["->"] * (len(chain) - 1)
+        return ix.bound_impls("Caller", "user", chain, ops, op, member, ["user"])
+
+    def test_catch_all_stub_is_never_an_implementation(self):
+        ix = self.make()
+        self.assertEqual(ix.stub_fns[("stub", "mStubPciIo")], {"CatchAllStub"})
+        self.assertEqual(self.bound(ix, ["PciIo"], "GetLocation"), ({"BusGetLoc"}, "rule"))
+        self.assertEqual(self.bound(ix, ["PciIo"], "Attributes")[0], set())  # only the stub has one
+
+    def test_nested_member_follows_the_whole_path_and_installers(self):
+        ix = self.make()
+        # `PciIo->Pci.Read`: the installer's Pci.Read; not the stub, not a non-installer's OtherPciRead.
+        self.assertEqual(self.bound(ix, ["PciIo", "Pci"], "Read", op="."), ({"BusPciRead"}, "rule"))
+        self.assertEqual(self.bound(ix, ["PciIo", "Pci"], "Write", op="."), ({"BusPciWrite"}, "rule"))
+
+    def test_bound_protocol_uses_only_its_installers(self):
+        ix = self.make()
+        # Same struct type installed under another GUID (a storage agent) is not this protocol.
+        self.assertEqual(self.bound(ix, ["mProp"], "SetProperty"), ({"PropSet"}, "rule"))
+        self.assertIsNone(self.bound(ix, ["Unbound"], "SetProperty"))
+
+    def test_callbacks_follow_the_callers_libraries_and_phase(self):
+        ix = self.make()
+        self.assertEqual(ix.typed_impls("PeiCaller", "CALLBACKS", ("GetBase",)), ({"PeiGetBase"}, "rule"))
+
+    def test_library_nobody_links_is_not_a_candidate(self):
+        self.FNS = dict(self.FNS, NullGetBase="nulllib")
+        ix = self.make()
+        for lib in ("peilib", "dxelib"):
+            ix.modules[lib]["isLib"] = True
+        ix.modules["nulllib"] = {"phase": "", "libIds": [], "isLib": True}
+        ix.fn_info["NullGetBase"] = {"name": "NullGetBase", "module": "nulllib", "file": "nulllib.c", "line": 1,
+                                     "end": 1, "calls": [], "vars": {"Cb": "CALLBACKS"}}
+        ix.member_assigns.append(("NullGetBase", "nulllib", "nulllib.c", "Cb", "GetBase", "NullGetBase"))
+        ix.build_providers()
+        self.assertNotIn("NullGetBase", ix.typed_impls("Caller", "CALLBACKS", ("GetBase",))[0])
+
+    def test_hook_on_a_located_instance_is_not_the_implementation(self):
+        ix = self.make()
+        self.assertEqual(ix.typed_impls("ConCaller", "TEXT_OUT", ("SetMode",)), ({"ConSetMode"}, "rule"))
+        # The boot manager saves the old SetMode before replacing it: a hook, never a target.
+        self.assertEqual(ix.typed_impls("Caller", "TEXT_OUT", ("SetMode",))[0], {"ConSetMode"})
+
+    def test_patching_a_protocol_through_a_pointer_is_a_hook(self):
+        self.FNS = dict(self.FNS, FastSetMode="fast", RealSetMode="vid")
+        ix = self.make()
+        ix.modules.update({"fast": {"phase": "DXE", "libIds": []}, "vid": {"phase": "DXE", "libIds": []}})
+        ix.structs["EFI_TEXT_OUT_PROTOCOL"] = ["SetMode"]
+        for n, m in (("FastSetMode", "fast"), ("RealSetMode", "vid")):
+            ix.fn_info[n] = {"name": n, "module": m, "file": f"{m}.c", "line": 1, "end": 2, "calls": [],
+                             "vars": {"ConOut": "EFI_TEXT_OUT_PROTOCOL"}}
+        ix.globals["vid"]["mTextOut"] = {"type": "EFI_TEXT_OUT_PROTOCOL", "init": ["RealSetMode"], "file": "vid.c", "line": 1}
+        ix.raw_lines["fast.c"] = ["VOID Install (EFI_TEXT_OUT_PROTOCOL *ConOut) {", "  ConOut->SetMode = FastSetMode;"]
+        ix.member_assigns = [("FastSetMode", "fast", "fast.c", "ConOut", "SetMode", "FastSetMode")]
+        ix.build_providers()
+        self.assertEqual(ix.typed_impls("Caller", "EFI_TEXT_OUT_PROTOCOL", ("SetMode",))[0], {"RealSetMode"})
+
+    def test_private_struct_reusing_a_protocol_part_is_not_an_implementation(self):
+        ix = self.make()
+        ix.structs.update({"EFI_PCI_IO_PROTOCOL": ["Pci"], "EFI_PCI_IO_PROTOCOL_ACCESS": ["Read"],
+                           "PRIVATE_DEV": ["Pci"]})
+        ix.member_types.update({"EFI_PCI_IO_PROTOCOL": {"Pci": "EFI_PCI_IO_PROTOCOL_ACCESS"},
+                                "PRIVATE_DEV": {"Pci": "EFI_PCI_IO_PROTOCOL_ACCESS"}})
+        ix.globals["bus"]["mPciIo"] = {"type": "EFI_PCI_IO_PROTOCOL", "init": [["BusPciRead"]], "file": "bus.c", "line": 1}
+        ix.file_vars["other.c"] = {"mDev": "PRIVATE_DEV"}
+        ix.member_assigns = [("OtherPciRead", "other", "other.c", "mDev.Pci", "Read", "OtherPciRead")]
+        ix.build_providers()
+        self.assertEqual(ix.typed_impls("Caller", "EFI_PCI_IO_PROTOCOL_ACCESS", ("Read",))[0], {"BusPciRead"})
+        self.assertNotIn("OtherPciRead", ix.untyped_impls("Caller", "user.c", ["PciIo", "Pci"], "Read"))
+
+    def test_private_struct_embedding_a_whole_protocol_needs_a_handoff(self):
+        ix = self.make()
+        ix.structs.update({"EFI_PCI_IO_PROTOCOL": ["Pci"], "EFI_PCI_IO_PROTOCOL_ACCESS": ["Read"],
+                           "PRIVATE_DEV": ["Access"], "DEV_ACCESS": ["PciIo"], "BUS_DEV": ["PciIo"]})
+        ix.member_types.update({"EFI_PCI_IO_PROTOCOL": {"Pci": "EFI_PCI_IO_PROTOCOL_ACCESS"},
+                                "PRIVATE_DEV": {"Access": "DEV_ACCESS"}, "DEV_ACCESS": {"PciIo": "EFI_PCI_IO_PROTOCOL"},
+                                "BUS_DEV": {"PciIo": "EFI_PCI_IO_PROTOCOL"}})
+        ix.fn_info["OtherPciRead"]["vars"] = {"NewDev": "PRIVATE_DEV"}
+        ix.fn_info["BusPciRead"]["vars"] = {"Dev": "BUS_DEV"}
+        ix.member_assigns = [("OtherPciRead", "other", "other.c", "NewDev->Access.PciIo.Pci", "Read", "OtherPciRead"),
+                             ("BusPciRead", "bus", "bus.c", "Dev->PciIo.Pci", "Read", "BusPciRead")]
+        # Only the bus driver's object is installed: `Install (&H, &gPciIoGuid, &Dev->PciIo)`.
+        ix.handed_types, ix.handed_vars = set(), set()
+        ix.note_handoff("BusPciRead", "&Dev->PciIo")
+        ix.build_providers()
+        self.assertEqual(ix.typed_impls("Caller", "EFI_PCI_IO_PROTOCOL", ("Pci", "Read"))[0], {"BusPciRead"})
+        self.assertEqual(ix.typed_impls("Caller", "EFI_PCI_IO_PROTOCOL_ACCESS", ("Read",))[0], {"BusPciRead"})
+        # Handed out by a factory (`*PciIo = &NewDev->Access.PciIo;`): then it counts too.
+        ix.body_handoffs = [("OtherPciRead", "NewDev->Access")]          # `*Out = &NewDev->Access;`: not an interface
+        ix.build_providers()
+        self.assertEqual(ix.typed_impls("Caller", "EFI_PCI_IO_PROTOCOL", ("Pci", "Read"))[0], {"BusPciRead"})
+        ix.body_handoffs = [("OtherPciRead", "NewDev->Access.PciIo")]
+        ix.build_providers()
+        self.assertEqual(ix.typed_impls("Caller", "EFI_PCI_IO_PROTOCOL", ("Pci", "Read"))[0],
+                         {"BusPciRead", "OtherPciRead"})
+
+    def test_object_origin_picks_among_same_module_candidates(self):
+        self.FNS = dict(self.FNS)
+        ix = self.make()
+        ix.structs.update({"REG_ACCESS": ["Read32"], "SB_ACCESS": ["Access"], "PCIE_ACCESS": ["Access"],
+                           "STREAM": ["Open"]})
+        ix.member_types.update({"SB_ACCESS": {"Access": "REG_ACCESS"}, "PCIE_ACCESS": {"Access": "REG_ACCESS"}})
+        for n in ("SbRead32", "PcieRead32", "PortCaller", "PkgOpen", "OtherOpen", "PkgCtor", "OtherCtor", "Reads"):
+            self.FNS[n] = "soc"
+            ix.fn_info[n] = {"name": n, "module": "soc", "file": "soc.c", "vars": {}, "line": 1, "end": 1, "calls": []}
+        ix.modules["soc"] = {"phase": "DXE", "libIds": []}
+        ix.fn_info["SbRead32"]["vars"] = {"Sb": "SB_ACCESS"}
+        ix.fn_info["PcieRead32"]["vars"] = {"Pcie": "PCIE_ACCESS"}
+        ix.fn_info["PkgCtor"]["vars"] = {"S": "STREAM"}
+        ix.fn_info["OtherCtor"]["vars"] = {"S": "STREAM"}
+        ix.member_assigns = [("SbRead32", "soc", "soc.c", "Sb->Access", "Read32", "SbRead32"),
+                             ("PcieRead32", "soc", "soc.c", "Pcie->Access", "Read32", "PcieRead32"),
+                             ("PkgCtor", "soc", "pkg.c", "S", "Open", "PkgOpen"),
+                             ("OtherCtor", "soc", "other.c", "S", "Open", "OtherOpen")]
+        ix.build_providers()
+        self.assertEqual(ix.typed_impls("PortCaller", "REG_ACCESS", ("Read32",))[0], {"SbRead32", "PcieRead32"})
+        ix.ptr_origins["RegisterAccess"].add(("soc", "SB_ACCESS"))   # Port->RegisterAccess = &Sb.Access;
+        self.assertEqual(ix.typed_impls("PortCaller", "REG_ACCESS", ("Read32",), ["Port", "RegisterAccess"])[0],
+                         {"SbRead32"})
+        ix.fn_info["Reads"]["callAssigns"] = {"Reader": "PkgCtor"}    # Reader = PkgCtor (...);
+        self.assertEqual(ix.typed_impls("Reads", "STREAM", ("Open",), ["Reader"])[0], {"PkgOpen"})
+        # `Access = &Sb.Access;` then `Access->Read32 ()`
+        ix.fn_info["PortCaller"]["varAssigns"] = {"Access": "Sb.Access"}
+        ix.fn_info["PortCaller"]["vars"] = {"Sb": "SB_ACCESS"}
+        self.assertEqual(ix.typed_impls("PortCaller", "REG_ACCESS", ("Read32",), ["Access"])[0], {"SbRead32"})
+        # `Access = Controller->RegisterAccess;` then `Access->Read32 ()`: the field's origin applies.
+        ix.fn_info["Reads"]["varCopies"] = {"Cfg": "Controller->RegisterAccess"}
+        self.assertEqual(ix.typed_impls("Reads", "REG_ACCESS", ("Read32",), ["Cfg"])[0], {"SbRead32"})
+        # Two-level chain, field set in a library the caller does not link (`Ci->CfgAccess = &mPcie[i].Access;`).
+        ix.ptr_origins["CfgAccess"].add(("ctrlinfo", "PCIE_ACCESS"))
+        ix.fn_info["Reads"]["varCopies"] = {"Cfg": "Handle->Controller->CfgAccess"}
+        self.assertEqual(ix.typed_impls("Reads", "REG_ACCESS", ("Read32",), ["Cfg"])[0], {"PcieRead32"})
+        # `SmiCtx->Cfg.CfgAccess->Read32 ()` (cast parameter, embedded struct, pointer field)
+        self.assertEqual(ix.typed_impls("Reads", "REG_ACCESS", ("Read32",), ["SmiCtx", "Cfg", "CfgAccess"])[0],
+                         {"PcieRead32"})
+        # Field set from a function's result: `Ci->MadeAccess = GetSbAccess ();` with `return &mSb.Access;`
+        ix.fn_info["GetSb"] = {"name": "GetSb", "module": "soc", "file": "soc.c", "vars": {"mSb": "SB_ACCESS"},
+                               "line": 1, "end": 1, "calls": [], "returns": ["mSb.Access"]}
+        ix.ptr_makers = defaultdict(set, {"MadeAccess": {("soc", "GetSb")}})
+        self.assertEqual(ix.typed_impls("Reads", "REG_ACCESS", ("Read32",), ["Dev", "MadeAccess"])[0], {"SbRead32"})
+
+    def test_object_handed_out_by_a_member_function(self):
+        self.FNS = dict(self.FNS)
+        ix = self.make()
+        ix.structs.update({"STREAM": ["Read"], "PKG_CTX": ["Reader"], "OTHER_CTX": ["Reader"], "PKG_API": ["GetReader"]})
+        ix.member_types.update({"PKG_CTX": {"Reader": "STREAM"}, "OTHER_CTX": {"Reader": "STREAM"}})
+        fns = {"PkgRead": "PKG_CTX", "OtherRead": "OTHER_CTX", "PkgGetReader": "PKG_CTX", "Use": ""}
+        for n, ctx in fns.items():
+            self.FNS[n] = "pkg"
+            ix.fn_info[n] = {"name": n, "module": "pkg", "file": "pkg.c", "line": 1, "end": 1, "calls": [],
+                             "vars": {"Ctx": ctx, "Context": ctx} if ctx else {}}
+        ix.modules["pkg"] = {"phase": "DXE", "libIds": []}
+        ix.globals["pkg"]["mApi"] = {"type": "PKG_API", "init": ["PkgGetReader"], "file": "pkg.c", "line": 1}
+        ix.fn_info["PkgGetReader"]["returns"] = ["Context->Reader"]
+        ix.member_assigns = [("PkgRead", "pkg", "pkg.c", "Ctx->Reader", "Read", "PkgRead"),
+                             ("OtherRead", "pkg", "pkg.c", "Ctx->Reader", "Read", "OtherRead")]
+        ix.build_providers()
+        use = ix.fn_info["Use"]
+        use["vars"] = {"Api": "PKG_API"}
+        use["memberCallAssigns"] = {"R": "Api->GetReader"}     # R = Api->GetReader (Api);
+        self.assertEqual(ix.typed_impls("Use", "STREAM", ("Read",), ["R"])[0], {"PkgRead"})
+        # Passed as an argument: `Check (Api->GetReader (Api));` then `Reader->Read (...)` inside Check.
+        self.FNS["Check"] = "pkg"
+        ix.fn_info["Check"] = {"name": "Check", "module": "pkg", "file": "pkg.c", "line": 1, "end": 1, "calls": [],
+                               "vars": {"Reader": "STREAM"}, "params": ["Reader", "Size"]}
+        ix.param_args = {"Check": [("Use", 0, "Api->GetReader (Api)")]}
+        self.assertEqual(ix.typed_impls("Check", "STREAM", ("Read",), ["Reader"])[0], {"PkgRead"})
+        # Callee copies the parameter first: `LocalReader = Reader;  LocalReader->Read (...)`.
+        ix.fn_info["Check"]["varAliases"] = {"LocalReader": "Reader"}
+        self.assertEqual(ix.typed_impls("Check", "STREAM", ("Read",), ["LocalReader"])[0], {"PkgRead"})
+        # Caller stores the factory result first: `R = Api->GetReader (Api);  Check (R, ...)`.
+        ix.param_args = {"Check": [("Use", 0, "R")]}
+        self.assertEqual(ix.typed_impls("Check", "STREAM", ("Read",), ["Reader"])[0], {"PkgRead"})
+        ix.param_args = {}
+        self.assertEqual(ix.typed_impls("Check", "STREAM", ("Read",), ["Reader"])[0], {"PkgRead", "OtherRead"})
+
+    def test_static_function_is_only_visible_in_its_own_file(self):
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.modules = {"drv": {"libIds": ["iolib", "util"]}, "iolib": {"libIds": []}, "util": {"libIds": []}}
+        ix.funcs = defaultdict(dict, {"iolib": {"IoWrite8": ["io"]}, "util": {"IoWrite8": ["st"], "Helper": ["hp"]},
+                                      "drv": {}})
+        ix.fn_info = {"io": {"file": "IoLib.c"}, "st": {"file": "Misc.c", "static": True},
+                      "hp": {"file": "Inline.h", "static": True}}
+        self.assertEqual(ix.resolve("drv", "IoWrite8", "Reset.c"), (["io"], "exact"))
+        self.assertEqual(ix.resolve("drv", "Helper", "Reset.c"), (["hp"], "exact"))
+        ix.funcs["util"]["Local"] = ["st"]
+        self.assertEqual(ix.resolve("util", "Local", "Misc.c"), (["st"], "exact"))
+        r = cscan.scan("STATIC\nVOID\nIoWrite8 (UINT16 P)\n{\n  Out (P);\n}\nVOID G (VOID) { }\n", None)["functions"]
+        self.assertEqual([f["static"] for f in r], [True, False])
+
+    def test_console_virtual_handle_is_the_splitter(self):
+        ix = self.make()
+        ix.console_setters = defaultdict(int, {"con": 6, "boot": 1})
+        ix.console_vars = defaultdict(set, {"user": {"TextInEx"}})
+        self.assertEqual(ix.console_modules(), {"con"})
+        scope = ["user"]
+        self.assertTrue(ix.console_receiver("Caller", "user", ["gST", "ConOut"], scope))
+        self.assertTrue(ix.console_receiver("Caller", "user", ["TextInEx"], scope))   # HandleProtocol (gST->ConsoleInHandle)
+        ix.fn_info["Caller"]["varCopies"] = {"Out": "gST->ConOut"}
+        self.assertTrue(ix.console_receiver("Caller", "user", ["Out"], scope))
+        self.assertFalse(ix.console_receiver("Caller", "user", ["PciIo"], scope))
+        self.assertIsNotNone(indexer_mod.CONSOLE_SET.search("  gST->ConOut = &mConOut.TextOut;"))
+        self.assertIsNone(indexer_mod.CONSOLE_SET.search("  if (gST->ConOut == NULL)"))
+
+    def test_array_slot_keeps_the_object_stored_in_it(self):
+        self.FNS = dict(self.FNS)
+        ix = self.make()
+        ix.structs.update({"RADIO_PROTOCOL": ["RadioControl"], "RADIO_DEV": ["Ptr"]})
+        ix.member_types.update({"RADIO_DEV": {"Ptr": "RADIO_PROTOCOL"}})
+        for n, m in (("WlanControl", "wlan"), ("BtControl", "bt"), ("Disable", "mgr")):
+            self.FNS[n] = m
+            ix.fn_info[n] = {"name": n, "module": m, "file": f"{m}.c", "vars": {"P": "RADIO_PROTOCOL"},
+                             "line": 1, "end": 1, "calls": []}
+            ix.modules[m] = {"phase": "DXE", "libIds": []}
+        ix.member_assigns = [("WlanControl", "wlan", "wlan.c", "P", "RadioControl", "WlanControl"),
+                             ("BtControl", "bt", "bt.c", "P", "RadioControl", "BtControl")]
+        ix.instances = {"gWlanGuid": {("wlan", "P")}, "gBtGuid": {("bt", "P")}}
+        ix.globals["mgr"]["mDevs"] = {"type": "RADIO_DEV", "init": None, "file": "mgr.c", "line": 1}
+        ix.build_providers()
+        ix.slot_origins = {("mDevs", "DEV_WLAN", "Ptr"): {"types": set(), "guids": {"gWlanGuid"}}}
+        ix.pending_members = [("Disable", "mgr", "mgr.c", {"member": "RadioControl", "receiver": "mDevs[DEV_WLAN].Ptr",
+                                                            "line": 3, "args": [], "op": "->"})]
+        edges = []
+        ix.edge = lambda src, dst, kind, conf, *a: edges.append((src, dst, kind))
+        ix.unresolved = lambda *a: None
+        ix.snippet = lambda *a: ""
+        ix.console_setters = {}
+        ix.progress = lambda *a: None
+        ix.stage_members()
+        self.assertEqual({d for s, d, k in edges if s == "Disable"}, {"WlanControl"})
+        edges.clear()
+        ix.slot_origins = {}
+        ix.stage_members()
+        self.assertEqual({d for s, d, k in edges if s == "Disable"}, {"WlanControl", "BtControl"})
+        # Variable index: only what was stored in some slot (BT never was).
+        edges.clear()
+        ix.slot_origins = {("mDevs", "DEV_WLAN", "Ptr"): {"types": set(), "guids": {"gWlanGuid"}}}
+        ix.pending_members[0][3]["receiver"] = "mDevs[Index].Ptr"
+        ix.stage_members()
+        self.assertEqual({d for s, d, k in edges if s == "Disable"}, {"WlanControl"})
+
+    def test_conditional_duplicate_and_comment_table_names(self):
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.fn_info = {"alt": {"file": "alt.c"}, "gen": {"file": "util.c", "conditional": True},
+                      "Use": {"name": "Use", "module": "m", "file": "use.c", "line": 1, "end": 3}}
+        self.assertEqual(ix.certain(["gen", "alt"]), ["alt"])
+        ix.modules = {"m": {"libIds": []}}
+        ix.table_index = {"unused": [("table:x.h#unused", "", "x.h", [])], "mCmds": [("table:m#mCmds", "m", "use.c", [])]}
+        ix.raw_lines = {"use.c": ["VOID Use (VOID) {", "  /* the unused bits */ Run (mCmds); // unused", "}"]}
+        edges = []
+        ix.edge = lambda src, dst, kind, conf, *a: edges.append((dst, conf))
+        ix.snippet = lambda *a: ""
+        ix.table_refs("Use", ix.fn_info["Use"], "m", "use.c")
+        self.assertEqual(edges, [("table:m#mCmds", "exact")])
+        edges.clear()
+        ix.table_index["FanData"] = [("table:x.h#FanData", "", "x.h", [])]
+        ix.table_index["mDrives"] = [("table:y.h#mDrives", "", "y.h", [])]
+        ix.file_vars = {"use.c": {"mDrives": "DRIVE"}}
+        ix.raw_lines["use.c"][1] = "  X = Policy->Fan.FanData[1]; Y = mDrives[0];"
+        ix.table_refs("Use", ix.fn_info["Use"], "m", "use.c")
+        self.assertEqual(edges, [])
+        r = cscan.scan("#ifdef MAYBE_ALT\nVOID Gen (VOID) { }\n#endif\nVOID Alt (VOID) { }\n", {"undefined": set()})
+        self.assertEqual([(f["name"], bool(f.get("conditional"))) for f in r["functions"]], [("Gen", True), ("Alt", False)])
+
+    def test_registrations_that_never_run_are_dropped(self):
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.raw_lines = {"lib.c": ["VOID SiliconConfig (VOID)", "{", "  Notify (&mDesc);", "}",
+                                  "VOID Ctor (VOID)", "{",
+                                  "  Status = gBS->LocateProtocol (&gMmBaseGuid, NULL, (VOID **) &MmBase);",
+                                  "  if (!EFI_ERROR (Status)) {", "    MmBase->InMm (MmBase, &InMm);", "  }",
+                                  "  if (InMm) {", "    Register (Handler, &gHGuid, &H);", "  }",
+                                  "  Register (Other, &gOGuid, &H);", "}"]}
+        ix.fn_info = {"host": {"name": "SiliconConfig", "module": "lib", "file": "lib.c", "line": 1, "end": 4},
+                      "ctor": {"name": "Ctor", "module": "lib", "file": "lib.c", "line": 5, "end": 15}}
+        ix.modules = {"lib": {"isLib": True, "info": {"entry": []}}}
+        ix.instances = {"gHGuid": {("x", "y")}}
+        ix.reg_sites = [("host", "lib.c", 3), ("ctor", "lib.c", 12), ("ctor", "lib.c", 14)]
+        ix.in_refs = {"ctor": {"someone"}}
+        ix.referenced_names = {"Ctor"}
+        deleted = []
+        ix.conn = type("C", (), {"execute": lambda self, sql, args: deleted.append(args)})()
+        ix.unresolved = lambda *a: None
+        ix.prune_dead_registrations()
+        self.assertEqual(deleted, [("lib.c", 3), ("lib.c", 12)])
+        self.assertEqual((ix.stats["registrations.host_unreachable"], ix.stats["registrations.guard_protocol_absent"]), (1, 1))
+
+    def test_pei_code_never_reaches_a_dxe_implementation(self):
+        ix = self.make()
+        ix.modules["peim2"] = {"phase": "PEI", "libIds": []}
+        self.FNS = dict(self.FNS, PeiUser="peim2")
+        ix.fn_info["PeiUser"] = {"name": "PeiUser", "module": "peim2", "file": "u.c", "vars": {}, "line": 1, "end": 1,
+                                 "calls": []}
+        # Only a DXE driver fills PCI_ACCESS.Read here: a PEI caller gets nothing rather than a DXE function.
+        self.assertEqual(ix.typed_impls("PeiUser", "PCI_IO", ("Pci", "Read"))[0], set())
+        self.assertTrue(ix.typed_impls("Caller", "PCI_IO", ("Pci", "Read"))[0])
+
+    def test_static_pointer_never_set(self):
+        ix = Indexer.__new__(Indexer)
+        ix.raw_lines = {"k.c": ["STATIC KEY_EX *gpKeyEx = NULL;", "VOID P (VOID) {", "  gpKeyEx->ReadKey (gpKeyEx);", "}"],
+                        "j.c": ["STATIC KEY_EX *gpKeyEx = NULL;",
+                                "VOID I (VOID) { gBS->LocateProtocol (&g, NULL, (VOID **) &gpKeyEx); }"]}
+        self.assertTrue(ix.static_never_set("k.c", "gpKeyEx"))
+        self.assertFalse(ix.static_never_set("j.c", "gpKeyEx"))
+
+    def test_static_pointer_tested_with_and_and_zero_init(self):
+        # #58: `= 0` and `X && gp` (an `&&`, not an address-of) never count as setting it.
+        ix = Indexer.__new__(Indexer)
+        ix.raw_lines = {"k.c": ["STATIC EFI_KEY_EX_PROTOCOL *gpKeyEx = 0;", "VOID P (VOID) {",
+                                "  if (Ready && gpKeyEx != NULL) { gpKeyEx->ReadKey (gpKeyEx, &K); }", "}"],
+                        "g.c": ["KEY_EX *mKey = NULL;", "VOID P (VOID) { mKey->ReadKey (mKey); }"],
+                        "h.c": ["KEY_EX *mShared = NULL;", "VOID P (VOID) { mShared->ReadKey (mShared); }"],
+                        "o.c": ["VOID Q (VOID) { Locate (&mShared); }"]}
+        ix.fn_info = {"a": {"module": "m", "file": "g.c"}, "b": {"module": "m", "file": "h.c"},
+                      "c": {"module": "m", "file": "o.c"}}
+        ix.file_externs = {}
+        self.assertTrue(ix.static_never_set("k.c", "gpKeyEx"))
+        self.assertTrue(ix.static_never_set("g.c", "mKey", "m"))
+        self.assertFalse(ix.static_never_set("h.c", "mShared", "m"))   # another file of the module sets it
+
+    def test_extern_in_a_c_file_still_reaches_the_table(self):
+        # #64: `extern T mBoardData;` in one .c, the table defined in another .c of the same module.
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.modules = {"m": {"libIds": []}}
+        ix.fn_info = {"Use": {"name": "Use", "module": "m", "file": "use.c", "line": 2, "end": 4}}
+        ix.table_index = {"mBoardData": [("table:m#mBoardData", "m", "data.c", [])]}
+        text = "extern BOARD_DATA mBoardData;\nVOID Use (VOID) {\n  Read (&mBoardData);\n}\n"
+        r = cscan.scan(text, None)
+        self.assertEqual(r["externs"], ["mBoardData"])
+        ix.raw_lines = {"use.c": text.splitlines()}
+        ix.file_vars = {"use.c": r["fileVars"]}
+        ix.file_externs = {"use.c": set(r["externs"])}
+        ix.globals = {"m": {}}
+        edges = []
+        ix.edge = lambda src, dst, kind, conf, *a: edges.append((dst, conf))
+        ix.snippet = lambda *a: ""
+        ix.table_refs("Use", ix.fn_info["Use"], "m", "use.c")
+        self.assertEqual(edges, [("table:m#mBoardData", "exact")])
+        ix.file_externs = {}
+        edges.clear()
+        ix.table_refs("Use", ix.fn_info["Use"], "m", "use.c")
+        self.assertEqual(edges, [])    # a real definition of that name in use.c still shadows it
+
+    def test_device_path_filter_and_guid_field_guard(self):
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.raw_lines = {"t.c": ["VOID Find (VOID) {",
+                                "  gBS->HandleProtocol (H, &gEfiDevicePathProtocolGuid, (VOID **) &Dp);",
+                                "  gBS->HandleProtocol (H, &gEfiGraphicsOutputProtocolGuid, (VOID **) &mGop);", "}"],
+                        "d.c": ["VOID Id (VOID) {",
+                                "  if (CompareGuid (&DiskInfo->Interface, &gEfiDiskInfoScsiInterfaceGuid) ||",
+                                "      CompareGuid (&DiskInfo->Interface, &gEfiDiskInfoUfsInterfaceGuid)) {",
+                                "    DiskInfo->Inquiry (DiskInfo, B, &S);", "  }", "}"]}
+        ix.fn_info = {"Find": {"module": "u", "file": "t.c", "line": 1, "end": 4},
+                      "Id": {"module": "u", "file": "d.c", "line": 1, "end": 6}}
+        self.assertTrue(ix.wants_device_path("t.c", "mGop"))
+        self.assertFalse(ix.wants_device_path("t.c", "Dp2"))
+        ix.fn_consts = {"SdInquiry": {"Interface": "EFI_DISK_INFO_SD_MMC_INTERFACE_GUID"},
+                        "ScsiInquiry": {"Interface": "EFI_DISK_INFO_SCSI_INTERFACE_GUID"}}
+        call = {"line": 4}
+        self.assertEqual(ix.guid_field_guard("Id", "d.c", call, ["DiskInfo"], {"SdInquiry", "ScsiInquiry", "Other"}),
+                         {"ScsiInquiry", "Other"})
+        self.assertEqual(indexer_mod.guid_key("gEfiDiskInfoScsiInterfaceGuid"),
+                         indexer_mod.guid_key("EFI_DISK_INFO_SCSI_INTERFACE_GUID"))
+
+    def test_console_handle_copied_to_a_local(self):
+        # #65: `Handle = gST->ConsoleInHandle;  HandleProtocol (Handle, &Guid, &If)` binds If to the splitter.
+        r = cscan.scan("VOID W (VOID) {\n  Handle = gST->ConsoleInHandle;\n"
+                       "  gBS->HandleProtocol (Handle, &gEfiSimpleTextInputExProtocolGuid, (VOID **) &If);\n"
+                       "  If->ReadKeyStrokeEx (If, &K);\n}\n", None)
+        self.assertEqual(r["functions"][0]["varCopies"].get("Handle", "").replace(" ", ""), "gST->ConsoleInHandle")
+
+    def test_cpp_member_call_never_reaches_a_free_function(self):
+        ix = self.make()
+        self.assertEqual(ix.untyped_impls("CppCaller", "ui.cpp", ["mSpin"], "SetStyle"), set())
+        self.assertEqual(ix.untyped_impls("Caller", "user.c", ["mOps"], "SetStyle"), {"SetStyle"})
+        ix.class_fields = {"CPage": {"mSpin": "CInput"}}
+        ix.class_bases = {"CPage": ["CFrame"]}
+        self.assertEqual(ix.chain_type(ix.fn_info["CppCaller"], "ui.cpp", "mSpin"), "CInput")
+
+    def test_cpp_calls_stay_on_the_inheritance_chain(self):
+        ix = self.make()
+        ix.class_bases = {"CScrollableText": ["CLabel"], "CLabel": ["CText"], "CText": ["CControl"],
+                          "CPage": ["CFrame"], "CFrame": ["CContainer"], "CItemList": ["CContainer"]}
+        ix.fn_info = {"caller": {"name": "CScrollableText::Paint", "module": "m1"},
+                      "page": {"name": "CPage::KeyPress", "module": "m1"},
+                      "free": {"name": "SetStyle", "module": "m1"},
+                      "frame": {"name": "CFrame::DrawBackground", "module": "m1"},
+                      "ctrl": {"name": "CControl::DrawBackground", "module": "m1"},
+                      "items": {"name": "CItemList::SetFocusIntoContainer", "module": "m1"},
+                      "cont": {"name": "CContainer::SetFocusIntoContainer", "module": "m1"},
+                      "style": {"name": "CCheckBox::SetStyle", "module": "m1"}}
+        ix.modules["m1"] = {"phase": "DXE", "libIds": []}
+        self.assertEqual(ix.scope_methods("caller", "DrawBackground", ["frame", "ctrl"]), ["ctrl"])
+        self.assertEqual(ix.scope_methods("caller", "DrawBackground", ["frame"]), [])
+        self.assertEqual(ix.scope_methods("page", "SetFocusIntoContainer", ["items", "cont"]), ["cont"])
+        self.assertEqual(ix.scope_methods("free", "SetStyle", ["free", "style"]), ["free"])
+        ix.funcs = {"m1": {"CCheckBox::SetStyle": ["style"]}}
+        ix.class_bases["CCheckBox"] = ["CControl"]
+        self.assertEqual(ix.method_lookup("m1", "CCheckBox", "SetStyle"), {"style"})
+        self.assertEqual(ix.method_lookup("m1", "CCheckBox", "Missing"), set())
+
+
+class PackageCopyTests(unittest.TestCase):
+    def test_dec_copy_is_chosen_by_built_infs_or_packages_path(self):
+        from code_flow import sources
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for tree in ("TreeA", "TreeB"):
+                (repo / tree / "MdePkg" / "Library" / "X").mkdir(parents=True)
+                (repo / tree / "MdePkg" / "MdePkg.dec").write_text("[Defines]\n", encoding="utf-8")
+            built = repo / "TreeB" / "MdePkg" / "Library" / "X" / "X.inf"
+            built.write_text("[Defines]\n", encoding="utf-8")
+            indexer = Indexer.__new__(Indexer)
+            indexer.warnings = []
+            indexer.modules = {"m": {"inf": built.resolve()}}
+            indexer.finder = sources.InfFinder(repo)
+            self.assertEqual(indexer.pick_dec("MdePkg/MdePkg.dec"), (repo / "TreeB/MdePkg/MdePkg.dec").resolve())
+            indexer.modules = {}
+            self.assertIsNone(indexer.pick_dec("MdePkg/MdePkg.dec"))
+            self.assertTrue(indexer.warnings)
+            indexer.finder = sources.InfFinder(repo, ["TreeA"])
+            self.assertEqual(indexer.pick_dec("MdePkg/MdePkg.dec"), (repo / "TreeA/MdePkg/MdePkg.dec").resolve())
+
+
+class MacroAndCallbackTests(unittest.TestCase):
+    def test_dsc_defines_follow_include_and_keep_user_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Inc.dsc").write_text("DEFINE SI_PKG = Silicon/$(CHIP)Pkg\n", encoding="utf-8")
+            (root / "P.dsc").write_text("[Defines]\n  PLATFORM_NAME = P\n  DEFINE CHIP = Nova\n"
+                                        "  DEFINE BOARD = Old\n!include Inc.dsc\n", encoding="utf-8")
+            macros = edkparse.parse_dsc_defines(root / "P.dsc", [root], {"BOARD": "New"})
+            self.assertEqual((macros["SI_PKG"], macros["BOARD"], macros["PLATFORM_NAME"]),
+                             ("Silicon/NovaPkg", "New", "P"))
+
+    def test_dec_path_expands_or_falls_back_to_tail(self):
+        indexer = Indexer.__new__(Indexer)
+        indexer.warnings, indexer._macros = [], {"SI_PKG": "Silicon/NovaPkg"}
+        self.assertEqual(indexer.dec_path("$(SI_PKG)/SiPkg.dec"), "Silicon/NovaPkg/SiPkg.dec")
+        self.assertEqual(indexer.dec_path("$(NOPE)/Board/BoardPkg.dec"), "Board/BoardPkg.dec")
+        self.assertIsNone(indexer.dec_path("$(BOARD_PKG_DEC)"))
+        self.assertIn("--define", indexer.warnings[0])
+
+    def test_callback_arg_skips_tpl_and_null(self):
+        indexer = Indexer.__new__(Indexer)
+        indexer.stats = __import__("collections").defaultdict(int)
+        self.assertEqual(indexer.callback_arg(["EVT_NOTIFY_SIGNAL", "TPL_CALLBACK", "OnEvent", "NULL"], 2), "OnEvent")
+        self.assertEqual(indexer.callback_arg(["TPL_NOTIFY", "OnEvent", "NULL"], 0), "OnEvent")
+        self.assertIsNone(indexer.callback_arg(["&gGuid", "NULL", "&Reg"], 1))
+
+    def test_finish_publishes_new_db_even_if_old_one_is_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            folder = platforms.folder(data, "P")
+            folder.mkdir(parents=True)
+            (folder / "flow.db").write_text("old")
+            (folder / "flow.db.tmp").write_text("new")
+            # A reader holding the old file on Windows makes unlink fail: publishing must still work.
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+                result = indexer_mod.finish(platforms.db_path(data, "P"))
+            self.assertEqual(platforms.db_path(data, "P").read_text(), "new")
+            self.assertTrue((folder / "flow.db").exists())
+            self.assertEqual(result["removed"], [])
+            (folder / "flow.db.tmp").write_text("newer")
+            result = indexer_mod.finish(platforms.db_path(data, "P"))
+            self.assertEqual(platforms.db_path(data, "P").read_text(), "newer")
+            self.assertEqual(sorted(p.name for p in folder.glob("flow*.db")), [result["finished"]])
+            with self.assertRaises(ToolError):
+                indexer_mod.finish(platforms.db_path(data, "P"))
+
+    def test_scanner_keeps_one_side_of_unbalanced_if_else(self):
+        result = cscan.scan("VOID A (VOID)\n{\n#if X\n  if (P) {\n#else\n  if (Q) {\n#endif\n    Foo ();\n  }\n}\n"
+                            "#ifdef B\nVOID B1 (VOID) { Bar (); }\n#else\nVOID B2 (VOID) { Baz (); }\n#endif\n"
+                            "VOID After (VOID) { Qux (); }\n")
+        self.assertEqual([(f["name"], f["line"], f["end"]) for f in result["functions"]],
+                         [("A", 1, 10), ("B1", 12, 12), ("B2", 14, 14), ("After", 16, 16)])
+
+    def test_callback_position_by_argument_count(self):
+        indexer = Indexer.__new__(Indexer)
+        indexer.stats = __import__("collections").defaultdict(int)
+        indexer.rule_by_name = {"AddHandler": {"name": "AddHandler", "edge": "notify", "fnArg": 4,
+                                               "fnArgByCount": {"3": 1}, "event": "Ui"}}
+        indexer.rules = {}
+        seen = []
+        indexer.snippet = lambda *a: ""
+        indexer.node = lambda nid, *a, **k: nid
+        indexer.notify_edge = lambda fid, module, file, line, snip, node, fn, kind: seen.append(fn)
+        indexer.apply_rule("f", "m", "a.c", "AddHandler", ["Click", "OnClick", "NULL"], 1, True, "Ctrl")
+        indexer.apply_rule("f", "m", "a.c", "AddHandler", ["1", "2", "3", "Click", "OnPage", "NULL"], 2, True, "Mgr")
+        indexer.apply_rule("f", "m", "a.c", "AddHandler", ["1", "2"], 3, True, "Mgr")
+        self.assertEqual(seen, ["OnClick", "OnPage"])
+        self.assertEqual(indexer.stats["notify.arg_missing"], 1)
+
+
+class IndexTests(Base):
+    def test_only_build_set_is_indexed(self):
+        files = {r["file"] for r in self.flow.conn.execute("SELECT file FROM nodes")}
+        self.assertFalse(any(f and f.startswith("PlatformB/") for f in files))
+        self.assertEqual(self.flow.resolve_module("CpuDxe")[0]["otherCopies"], 1)
+
+    def test_function_pointer_protocol_call_is_found(self):
+        callers = self.flow.callers("InitializeCpu")["results"]
+        via = [r for r in callers if r["kind"] == "calls_via_protocol"]
+        self.assertEqual(via[0]["node"]["name"], "TimerDriverInitialize")
+        self.assertEqual(via[0]["confidence"], "rule")
+
+    def test_library_call_and_trace(self):
+        callees = self.flow.callees("InitializeCpu")["results"]
+        self.assertEqual(callees[0]["node"]["name"], "SampleLibHelper")
+        path = self.flow.trace("TimerDriverInitialize", "SampleLibInner")["paths"][0]
+        self.assertEqual([p["name"] for p in path],
+                         ["TimerDriverInitialize", "InitializeCpu", "SampleLibHelper", "SampleLibInner"])
+
+    def test_protocol_flow(self):
+        flow = self.flow.protocol_flow("gEfiCpuArchProtocolGuid")
+        self.assertEqual(flow["installedBy"][0]["node"]["name"], "InitializeCpuDxe")
+        self.assertEqual(flow["locatedBy"][0]["node"]["name"], "TimerDriverInitialize")
+        self.assertIn("InitializeCpu", [e["node"]["name"] for e in flow["implementedBy"]])
+        self.assertEqual(flow["dependedOnBy"][0]["node"]["name"], "TimerDxe")
+
+    def test_ppi_notify_event_and_pcd(self):
+        ppi = self.flow.protocol_flow("gSampleMemoryPpiGuid")
+        self.assertEqual(ppi["installedBy"][0]["node"]["name"], "PlatPeiEntry")
+        self.assertEqual(ppi["implementedBy"][0]["node"]["name"], "PlatGetMemorySize")
+        notify = self.flow.protocol_flow("gSampleEndOfPeiPpiGuid")
+        self.assertEqual(notify["notifies"][0]["node"]["name"], "PlatEndOfPeiCallback")
+        event = self.flow.get_node("event:ReadyToBoot")
+        self.assertEqual(event["outgoing"][0]["node"]["name"], "OnReadyToBoot")
+        pcd = self.flow.get_node("pcd:PcdSampleCpuMode")
+        self.assertEqual(pcd["incoming"][0]["node"]["name"], "InitializeCpuDxe")
+
+    def test_find_entry_uses_debug_strings(self):
+        result = self.flow.find_entry("end of PEI")["results"]
+        self.assertEqual(result[0]["name"], "PlatEndOfPeiCallback")
+        self.assertEqual(result[0]["position"], "PEI › PlatPei › PlatEndOfPeiCallback")
+
+    def test_dispatch_from_fdf_and_children(self):
+        kids = self.flow.children("phase:DXE")
+        self.assertEqual([n["name"] for n in kids["nodes"]], ["CpuDxe", "TimerDxe"])
+        # The page marks the phase's first and last module even when only one page is loaded.
+        self.assertEqual((kids["total"], kids["first"]["name"], kids["last"]["name"]), (2, "CpuDxe", "TimerDxe"))
+        page = self.flow.children("phase:DXE", limit=1)
+        self.assertTrue(page["more"])
+        self.assertEqual(page["last"]["name"], "TimerDxe")
+
+    def test_macro_dec_paths_are_resolved(self):
+        self.assertFalse([w for w in self.meta["warnings"] if "DEC" in w], self.meta["warnings"])
+        self.assertIn("gSamplePlatformGuid", self.indexer.decinfo)   # $(PLAT_PKG) from PlatformA.dsc
+        self.assertIn("gSampleIoProtocolGuid", self.indexer.decinfo)  # $(UNSET)/MdePkg/MdePkg.dec by tail
+
+    def test_local_rules_file(self):
+        self.assertEqual(len(self.meta["rules"]), 2)
+        notifies = self.flow.protocol_flow("gSampleIoProtocolGuid")["notifies"]
+        self.assertEqual([e["node"]["name"] for e in notifies], ["OnSampleHandler"])
+
+    def test_nested_member_calls(self):
+        bound = [r for r in self.flow.callers("SamplePciRead")["results"] if r["kind"] != "implemented_by"]
+        self.assertEqual([(r["node"]["name"], r["confidence"]) for r in bound], [("TimerDriverInitialize", "rule")])
+        unbound = [r for r in self.flow.callers("SampleMemWrite")["results"] if r["kind"] != "implemented_by"]
+        self.assertEqual([(r["node"]["name"], r["confidence"]) for r in unbound], [("TimerDriverInitialize", "guess")])
+        self.assertEqual([r for r in self.flow.callers("SamplePciWrite")["results"] if r["kind"] != "implemented_by"], [])
+
+    def test_driver_binding_helper_links_start(self):
+        callers = self.flow.callers("CpuBindingStart")["results"]
+        self.assertEqual(callers[0]["node"]["id"], "guid:gEfiDriverBindingProtocolGuid")
+        self.assertIn("InitializeCpuDxe",
+                      [e["node"]["name"] for e in self.flow.protocol_flow("gEfiDriverBindingProtocolGuid")["installedBy"]])
+
+    def test_implemented_by_snippet_is_source_text(self):
+        rows = self.flow.conn.execute("SELECT snippet FROM edges WHERE kind='implemented_by'").fetchall()
+        self.assertIn("EFI_CPU_ARCH_PROTOCOL  gCpu = {", [r[0] for r in rows])
+
+    def test_find_entry_searches_tables_and_defines(self):
+        by_value = self.flow.find_entry("0x0A51")
+        self.assertEqual(by_value["defines"][0]["name"], "SAMPLE_PID_CERT")
+        table = next(r for r in by_value["results"] if r["kind"] == "table")
+        self.assertEqual((table["name"], table["position"]), ("mSampleMap", "DXE › CpuDxe › mSampleMap"))
+        self.assertIn("BootCert", table["strings"][0])
+        names = {r["name"] for r in self.flow.find_entry("0xB72")["results"]}
+        self.assertTrue({"mSampleMap", "mSampleDefaults"} <= names, names)  # 0x00000B72 and 0x0B72
+        header_table = self.flow.lookup("table:MdePkg/Include/Protocol/SampleIo.h#mSampleDefaults")
+        self.assertTrue(any("0x0B72" in l for l in self.flow.read_code(header_table["id"])["lines"]))
+        self.assertNotIn("mSampleMap", {r["name"] for r in self.flow.find_entry("12")["results"]})
+        # #71: the PCD value the build used, straight from the module's AutoGen.h (no `Pcd` prefix needed).
+        pcd = self.flow.find_entry("0x1234")["defines"]
+        self.assertTrue(any(d["name"] == "_PCD_VALUE_SampleTimerTicks" for d in pcd), pcd)
+
+    def test_values_wider_than_int64(self):
+        masks = self.flow.find_entry("0xFFFFFFFFFFFFFFFF")
+        self.assertIn("SAMPLE_ALL_ONES", [d["name"] for d in masks["defines"]])
+        self.assertIn("mSampleMasks", {r["name"] for r in masks["results"]})
+        self.assertIn("mSampleMasks", {r["name"] for r in self.flow.find_entry("0x8000000000000000")["results"]})
+        wide = self.flow.conn.execute("SELECT num FROM defines WHERE name='SAMPLE_TOO_WIDE'").fetchone()
+        self.assertIsNone(wide[0])  # indexed by name, just not searchable by value
+
+    def edges_between(self, src_name, dst_name, kind):
+        return self.flow.conn.execute(
+            "SELECT e.confidence FROM edges e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst "
+            "WHERE a.name=? AND b.name=? AND e.kind=?", (src_name, dst_name, kind)).fetchall()
+
+    def test_member_call_checks_receiver_type(self):
+        self.assertEqual(self.edges_between("UseMemoryManager", "BufferManagerAllocate", "calls_via_protocol"), [])
+        self.assertEqual([r[0] for r in self.edges_between("UseBufferManager", "BufferManagerAllocate", "calls_via_protocol")],
+                         ["rule"])
+
+    def test_asm_function_is_indexed_and_called(self):
+        node = self.flow.conn.execute("SELECT file, attrs FROM nodes WHERE kind='function' AND name='CpuSleep'").fetchone()
+        self.assertTrue(node[0].endswith("X64/CpuSleep.nasm"))
+        self.assertIn("asm", node[1])
+        self.assertEqual(len(self.edges_between("IdleCpu", "CpuSleep", "calls")), 1)
+
+    def test_source_found_through_packages_path(self):
+        node = self.flow.conn.execute("SELECT file FROM nodes WHERE name='CpuOverrideHook'").fetchone()
+        self.assertEqual(node[0], "Override/PlatformA/CpuDxe/CpuOverride.c")
+        self.assertEqual(self.meta["stats"]["sources.packages_path"], 1)
+
+    def test_project_defines_prune_dead_branches(self):
+        called = {r[0] for r in self.flow.conn.execute(
+            "SELECT b.name FROM edges e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst "
+            "WHERE a.name='ConfigPaths' AND e.kind='calls'")}
+        self.assertEqual(called, {"LevelTwo"})
+
+    def test_read_code_is_limited_to_build_set(self):
+        code = self.flow.read_code("InitializeCpu")
+        self.assertTrue(any("InitializeCpu (" in line for line in code["lines"]))
+        with self.assertRaises(Exception):
+            self.flow.read_code(file="PlatformB/CpuDxe/CpuDxe.c")
+
+
+    def test_data_tables_are_connected(self):
+        tid = "table:PlatformA/TimerDxe/TimerDxe.inf@X64#mTimer"
+        users = [n["name"] for _, n in self.flow.edges(tid, "in", ["uses_table"])[0]]
+        self.assertIn("TimerDriverInitialize", users)
+        listed = [n["name"] for _, n in self.flow.edges(tid, "out", ["table_fn"])[0]]
+        self.assertIn("TimerDriverSetTimerPeriod", listed)
+
+
+class BootlogTests(Base):
+    def test_bootlog_reorders_dispatch(self):
+        result = bootlog.import_log(self.data, "PlatformA", SAMPLE / "bootlog.txt")
+        self.assertEqual(result["matched"], 3)
+        flow = Flow(self.data, "PlatformA")
+        try:
+            self.assertEqual([n["name"] for n in flow.children("phase:DXE")["nodes"]], ["TimerDxe", "CpuDxe"])
+        finally:
+            flow.close()
+
+
+class McpTests(Base):
+    def test_initialize_list_and_call(self):
+        server = mcp_server.Server(self.data)
+        self.addCleanup(server.close)
+        call = lambda m, p=None: server.dispatch(m, p or {})  # noqa: E731
+        self.assertEqual(call("initialize", {"protocolVersion": "2025-06-18"})["serverInfo"]["name"], "code-flow")
+        names = [t["name"] for t in call("tools/list")["tools"]]
+        self.assertIn("find_entry", names)
+        out = call("tools/call", {"name": "callers", "arguments": {"node": "InitializeCpu"}})
+        self.assertNotIn("isError", out)
+        self.assertIn("TimerDriverInitialize", out["content"][0]["text"])
+        bad = call("tools/call", {"name": "callers", "arguments": {"node": "NoSuchFunction"}})
+        self.assertTrue(bad["isError"])
+
+    def test_stdio_roundtrip(self):
+        lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                 {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": {"name": "find_entry", "arguments": {"keywords": "ReadyToBoot"}}}]
+        proc = subprocess.run([sys.executable, str(ROOT / "mcp_server.py"), "--data-dir", str(self.data)],
+                              input="\n".join(json.dumps(x) for x in lines) + "\n", capture_output=True,
+                              text=True, encoding="utf-8", timeout=60)
+        replies = [json.loads(x) for x in proc.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, 2])
+        self.assertIn("OnReadyToBoot", replies[1]["result"]["content"][0]["text"])
+
+
+class WebTests(Base):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.proc = subprocess.Popen([sys.executable, str(ROOT / "code_flow" / "web.py"), "--data-dir", str(cls.data),
+                                     "--port", "0"], stdout=subprocess.PIPE, text=True)
+        line = cls.proc.stdout.readline().strip()
+        cls.port = int(line.rsplit(":", 1)[1])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(10)
+        cls.proc.stdout.close()
+        super().tearDownClass()
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = json.loads(resp.read() or b"null") if resp.getheader("Content-Type", "").startswith("application/json") else None
+        conn.close()
+        return resp.status, data
+
+    def test_health_and_children(self):
+        status, data = self.request("GET", "/api/health")
+        self.assertEqual((status, data["id"]), (200, "code-flow"))
+        status, data = self.request("GET", "/api/children?platform=PlatformA&node=phase:PEI")
+        self.assertEqual(data["nodes"][0]["name"], "PlatPei")
+        status, data = self.request("GET", "/api/children?platform=PlatformA&node=phase:DXE&limit=1")
+        self.assertEqual((len(data["nodes"]), data["more"]), (1, True))
+        status, data = self.request("GET", "/api/children?platform=PlatformA&node=phase:DXE&limit=0")  # no limit
+        self.assertEqual((len(data["nodes"]), data["more"]), (2, False))
+
+    def test_reindex_while_serving(self):
+        headers = {"Content-Type": "application/json", "X-Toolbox-Request": "1"}
+        self.assertEqual(self.request("GET", "/api/children?platform=PlatformA&node=phase:DXE")[0], 200)
+        # This test process keeps its own connection (cls.flow) open on purpose: the rebuild must still publish.
+        status, data = self.request("POST", "/api/index", body=b'{"platform": "PlatformA"}', headers=headers)
+        self.assertEqual(status, 200, data)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            job = self.request("GET", "/api/job")[1]["job"]
+            if job["state"] != "running":
+                break
+            time.sleep(0.1)
+        self.assertEqual(job["state"], "done", job)
+        self.assertIn("flow-", platforms.db_path(self.data, "PlatformA").name)
+        self.assertEqual(self.request("GET", "/api/children?platform=PlatformA&node=phase:PEI")[1]["nodes"][0]["name"],
+                         "PlatPei")
+
+    def test_security_rules(self):
+        status, data = self.request("GET", "/api/health", headers={"Host": "evil.example:80"})
+        self.assertEqual((status, data["error"]["code"]), (403, "FORBIDDEN_HOST"))
+        status, data = self.request("POST", "/api/index", body=b"{}", headers={"Content-Type": "application/json"})
+        self.assertEqual((status, data["error"]["code"]), (403, "MISSING_TOOLBOX_HEADER"))
+
+
+if __name__ == "__main__":
+    unittest.main()

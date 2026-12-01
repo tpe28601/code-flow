@@ -1,0 +1,395 @@
+"""Read-only queries over flow.db, shared by the CLI, the web UI and the MCP server."""
+
+from collections import deque
+import json
+from pathlib import Path
+import re
+
+from code_flow import db, platforms
+from code_flow.paths import ToolError, read_text
+
+FLOW_KINDS = ("calls", "calls_via_protocol", "registers", "entry", "notify", "smi_handler", "implemented_by",
+              "fp_assign")
+ALL_KINDS = FLOW_KINDS + ("installs", "locates", "depends_on", "reads_pcd", "writes_pcd", "next", "uses_table",
+                          "table_fn")
+CONFIDENCE_RANK = {"exact": 0, "rule": 1, "guess": 2}
+MAX_LIMIT = 200
+
+
+def number(text):
+    text = (text or "").strip().rstrip("uUlL")
+    if not re.fullmatch(r"0[xX][0-9A-Fa-f]+|\d+", text):
+        return None
+    return int(text, 16) if text.lower().startswith("0x") else int(text)
+
+
+def canon(word):
+    """Numbers are searched in the canonical form the indexer appends to table rows (`0xa51`).
+    Short decimals (`12`) are too common to mean an id, so only hex or 3+ digits count."""
+    num = number(word)
+    if num is None or (not word.lower().startswith("0x") and len(word) < 3):
+        return ""
+    return f"0x{num:x}"
+
+
+class Flow:
+    def __init__(self, data, platform):
+        self.platform = platforms.get(data, platform)
+        self.repo = Path(self.platform["repo"])
+        self.conn = db.open_ro(platforms.db_path(data, platform))
+        self._names = {}
+
+    def close(self):
+        self.conn.close()
+
+    # ---------- basics ----------
+    def module_name(self, mid):
+        if not mid:
+            return ""
+        if mid not in self._names:
+            row = self.conn.execute("SELECT name FROM nodes WHERE id=?", (mid,)).fetchone()
+            self._names[mid] = row["name"] if row else mid
+        return self._names[mid]
+
+    def brief(self, row):
+        row = dict(row)
+        out = {"id": row["id"], "kind": row["kind"], "name": row["name"]}
+        if row.get("phase"):
+            out["phase"] = row["phase"]
+        if row.get("module") and row["module"] != row["id"]:
+            out["module"] = self.module_name(row["module"])
+        if row.get("file"):
+            out["at"] = f"{row['file']}:{row['line_start']}" if row.get("line_start") else row["file"]
+        return out
+
+    def get_row(self, nid):
+        row = self.conn.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
+        if not row:
+            raise ToolError("NODE_NOT_FOUND", f"找不到節點：{nid}")
+        return row
+
+    def lookup(self, ref, kinds=None):
+        """Accept a node id or a name. A name matching several nodes raises AMBIGUOUS with candidates."""
+        if not isinstance(ref, str) or not ref.strip():
+            raise ToolError("INVALID_ARGUMENTS", "需要節點 id 或名稱。")
+        ref = ref.strip()
+        row = self.conn.execute("SELECT * FROM nodes WHERE id=?", (ref,)).fetchone()
+        if row:
+            return row
+        sql = "SELECT * FROM nodes WHERE name=? COLLATE NOCASE"
+        rows = self.conn.execute(sql, (ref,)).fetchall()
+        if kinds:
+            rows = [r for r in rows if r["kind"] in kinds] or rows
+        if len(rows) == 1:
+            return rows[0]
+        if not rows:
+            raise ToolError("NODE_NOT_FOUND", f"建置集中找不到「{ref}」。可以先用 find_entry 搜尋。")
+        raise ToolError("AMBIGUOUS", f"「{ref}」對應 {len(rows)} 個節點，請改用 id。",
+                        candidates=[self.brief(r) for r in rows[:20]])
+
+    def edge_dict(self, row, other_side):
+        edge = {"kind": row["kind"], "confidence": row["confidence"], "node": self.brief(other_side)}
+        if row["file"]:
+            edge["at"] = f"{row['file']}:{row['line']}" if row["line"] else row["file"]
+        if row["snippet"]:
+            edge["code"] = row["snippet"]
+        return edge
+
+    def edges(self, nid, direction, kinds=None, limit=50, offset=0):
+        col, other = ("src", "dst") if direction == "out" else ("dst", "src")
+        kinds = tuple(kinds or ALL_KINDS)
+        marks = ",".join("?" * len(kinds))
+        rows = self.conn.execute(
+            f"SELECT e.*, n.id nid FROM edges e JOIN nodes n ON n.id = e.{other} "
+            f"WHERE e.{col}=? AND e.kind IN ({marks}) ORDER BY e.kind, e.line LIMIT ? OFFSET ?",
+            (nid, *kinds, limit + 1, offset)).fetchall()
+        more = len(rows) > limit
+        out = []
+        for row in rows[:limit]:
+            out.append((row, self.get_row(row["nid"])))
+        return out, more
+
+    # ---------- MCP-facing tools ----------
+    def get_node(self, ref):
+        row = self.lookup(ref)
+        out = self.brief(row)
+        if row["attrs"]:
+            out["attrs"] = json.loads(row["attrs"])
+        if row["kind"] in ("module", "library"):
+            copy = self.conn.execute("SELECT other_count FROM copies WHERE module=?", (row["id"],)).fetchone()
+            out["otherCopies"] = copy["other_count"] if copy else 0
+        for direction in ("out", "in"):
+            items, more = self.edges(row["id"], direction, limit=30)
+            out["outgoing" if direction == "out" else "incoming"] = [self.edge_dict(e, n) for e, n in items]
+            if more:
+                out[f"{'outgoing' if direction == 'out' else 'incoming'}More"] = True
+        return out
+
+    def walk(self, ref, direction, depth=1, edge_kinds=None, limit=20):
+        start = self.lookup(ref, ("function",))
+        kinds = edge_kinds or FLOW_KINDS
+        seen, out = {start["id"]}, []
+        queue = deque([(start["id"], 0)])
+        while queue and len(out) < limit:
+            nid, level = queue.popleft()
+            if level >= depth:
+                continue
+            items, _ = self.edges(nid, direction, kinds, limit=limit)
+            for edge, node in items:
+                if node["id"] in seen:
+                    continue
+                seen.add(node["id"])
+                out.append({"depth": level + 1, "via": self.brief(self.get_row(nid))["name"],
+                            **self.edge_dict(edge, node)})
+                queue.append((node["id"], level + 1))
+                if len(out) >= limit:
+                    break
+        return {"start": self.brief(start), "direction": "callers" if direction == "in" else "callees",
+                "results": out, "truncated": bool(queue) and len(out) >= limit}
+
+    def callers(self, ref, depth=1, edge_kinds=None, limit=20):
+        return self.walk(ref, "in", depth, edge_kinds, limit)
+
+    def callees(self, ref, depth=1, edge_kinds=None, limit=20):
+        return self.walk(ref, "out", depth, edge_kinds, limit)
+
+    def resolve_module(self, ref):
+        ref = ref.strip()
+        rows = self.conn.execute(
+            "SELECT * FROM nodes WHERE kind IN ('module','library') AND (name=? COLLATE NOCASE OR id=? "
+            "OR attrs LIKE ? OR file LIKE ?)", (ref, ref, f'%"guid": "{ref.upper()}"%', f"%/{ref}")).fetchall()
+        if not rows:
+            raise ToolError("NODE_NOT_FOUND", f"這個平台的建置集沒有模組「{ref}」。")
+        out = []
+        for row in rows[:10]:
+            copy = self.conn.execute("SELECT other_count FROM copies WHERE module=?", (row["id"],)).fetchone()
+            files = [r["file"] for r in self.conn.execute(
+                "SELECT DISTINCT file FROM nodes WHERE module=? AND kind='function' ORDER BY file", (row["id"],))]
+            pos = self.conn.execute("SELECT seq, fv FROM dispatch WHERE module=?", (row["id"],)).fetchone()
+            out.append({**self.brief(row), "attrs": json.loads(row["attrs"] or "{}"), "sourceFiles": files[:50],
+                        "otherCopies": copy["other_count"] if copy else 0,
+                        "dispatch": dict(pos) if pos else None,
+                        "note": "只讀這裡列出的檔案；其他同名副本沒有在這個平台建置。"})
+        return out
+
+    def protocol_flow(self, ref):
+        row = self.lookup(ref if ref.startswith("guid:") else ref, ("protocol", "ppi", "guid"))
+        if row["kind"] not in ("protocol", "ppi", "guid"):
+            raise ToolError("NOT_A_GUID", f"「{ref}」不是 Protocol／PPI／GUID。")
+        groups = {"installedBy": ("in", "installs"), "locatedBy": ("in", "locates"),
+                  "implementedBy": ("out", "implemented_by"), "notifies": ("out", "notify"),
+                  "smiHandlers": ("out", "smi_handler"), "dependedOnBy": ("in", "depends_on")}
+        out = {**self.brief(row), "attrs": json.loads(row["attrs"] or "{}")}
+        for key, (direction, kind) in groups.items():
+            items, more = self.edges(row["id"], direction, (kind,), limit=40)
+            out[key] = [self.edge_dict(e, n) for e, n in items]
+            if more:
+                out[key + "More"] = True
+        return out
+
+    def trace(self, src, dst, max_depth=8, max_paths=3):
+        a, b = self.lookup(src, ("function",)), self.lookup(dst, ("function",))
+        paths, queue = [], deque([[a["id"]]])
+        best = {a["id"]: 0}
+        while queue and len(paths) < max_paths:
+            path = queue.popleft()
+            if len(path) > max_depth:
+                continue
+            items, _ = self.edges(path[-1], "out", FLOW_KINDS, limit=200)
+            for edge, node in items:
+                nid = node["id"]
+                if nid in path:
+                    continue
+                if nid == b["id"]:
+                    paths.append(path + [nid])
+                    if len(paths) >= max_paths:
+                        break
+                    continue
+                if best.get(nid, 99) < len(path):
+                    continue
+                best[nid] = len(path)
+                queue.append(path + [nid])
+        return {"from": self.brief(a), "to": self.brief(b),
+                "paths": [[self.brief(self.get_row(n)) for n in p] for p in paths],
+                "note": "" if paths else f"{max_depth} 層內沒有路徑（只走 calls / Protocol / callback 類的邊）。"}
+
+    def boot_position(self, ref):
+        row = self.lookup(ref, ("module",))
+        if row["kind"] == "function":
+            row = self.get_row(row["module"])
+        pos = self.conn.execute("SELECT * FROM dispatch WHERE module=?", (row["id"],)).fetchone()
+        if not pos:
+            raise ToolError("NOT_DISPATCHED", f"「{row['name']}」不是會被 dispatch 的模組（可能是 library）。")
+        around = self.conn.execute("SELECT * FROM dispatch WHERE seq BETWEEN ? AND ? ORDER BY seq",
+                                   (pos["seq"] - 3, pos["seq"] + 3)).fetchall()
+        return {"module": self.brief(row), "seq": pos["seq"], "phase": pos["phase"], "fv": pos["fv"],
+                "orderSource": pos["source"],
+                "neighbors": [{"seq": r["seq"], "name": self.module_name(r["module"]), "fv": r["fv"]} for r in around]}
+
+    def find_entry(self, keywords, limit=20):
+        """Search names and string literals inside the build set; return where each hit sits in the boot flow."""
+        words = [w for w in re.split(r"[\s,;]+", keywords or "") if len(w) >= 2][:8]
+        if not words:
+            raise ToolError("INVALID_ARGUMENTS", "請給 1～8 個關鍵字。")
+        scores, defines = {}, []
+        for word in words:
+            found = self.defines_for(word)
+            defines.extend(found)
+            terms = [word] + [d["name"] for d in found[:5]]
+            for nid, how in (hit for term in terms for hit in self.search_one(term)):
+                hit = scores.setdefault(nid, {"score": 0, "matched": set(), "how": set()})
+                hit["score"] += 3 if how == "name" else 1
+                hit["matched"].add(word)
+                hit["how"].add(how)
+        ranked = sorted(scores.items(), key=lambda kv: (-len(kv[1]["matched"]), -kv[1]["score"]))[:limit]
+        out = []
+        for nid, hit in ranked:
+            row = self.get_row(nid)
+            item = {**self.brief(row), "matched": sorted(hit["matched"]), "matchedBy": sorted(hit["how"])}
+            item["position"] = self.position(row)
+            if "string" in hit["how"]:
+                terms = [t.lower() for t in words + [d["name"] for d in defines] + [canon(w) for w in words] if t]
+                strings = self.conn.execute("SELECT line, text FROM strings WHERE node=? LIMIT 400", (nid,)).fetchall()
+                item["strings"] = [f"L{s['line']}: {s['text']}" for s in strings
+                                   if any(t in s["text"].lower() for t in terms)][:3]
+            out.append(item)
+        result = {"keywords": words, "results": out,
+                  "hint": "先挑 1～3 個候選，用 callers／callees／protocol_flow 沿著有證據的邊追，再用 read_code 讀程式。"
+                          "kind=table 是資料表（預設值、對照表、policy），strings 是命中的那幾列。"}
+        if defines:
+            result["defines"] = defines[:10]
+        return result
+
+    def defines_for(self, word):
+        """#define names whose value is this number, or whose name contains the word."""
+        num = db.sql_int(number(word))
+        if num is not None:
+            rows = self.conn.execute("SELECT name, value, file, line FROM defines WHERE num=? LIMIT 20", (num,))
+        elif re.fullmatch(r"\w{3,}", word):
+            rows = self.conn.execute("SELECT name, value, file, line FROM defines WHERE name LIKE ? LIMIT 20",
+                                     (f"%{word}%",))
+        else:
+            return []
+        return [{"name": r["name"], "value": r["value"], "at": f"{r['file']}:{r['line']}"} for r in rows]
+
+    def search_one(self, word):
+        if canon(word):
+            # Table rows end with their numbers in canonical form, one per space-separated token.
+            for row in self.conn.execute("SELECT DISTINCT node FROM strings WHERE text LIKE ? LIMIT 100",
+                                         (f"% {canon(word)} %",)):
+                yield row["node"], "string"
+        like = f"%{word}%"
+        for row in self.conn.execute(
+                "SELECT id FROM nodes WHERE name LIKE ? AND kind NOT IN ('phase') LIMIT 100", (like,)):
+            yield row["id"], "name"
+        for row in self.conn.execute("SELECT DISTINCT node FROM strings WHERE text LIKE ? LIMIT 100", (like,)):
+            yield row["node"], "string"
+
+    def position(self, row):
+        parts = []
+        module = self.get_row(row["module"]) if row["module"] and row["module"] != row["id"] else row
+        if module["kind"] in ("module", "library"):
+            parts.append(module["phase"] or ("Library" if module["kind"] == "library" else "?"))
+            parts.append(module["name"])
+        if row["kind"] in ("function", "table"):
+            parts.append(row["name"])
+        return " › ".join(p for p in parts if p)
+
+    def read_code(self, ref=None, file=None, start=None, end=None):
+        if ref:
+            row = self.lookup(ref)
+            file = row["file"]
+            start = start or max(1, (row["line_start"] or 1) - 3)
+            end = end or (row["line_end"] or start + 60) + 2
+        if not file:
+            raise ToolError("INVALID_ARGUMENTS", "需要節點或檔案。")
+        known = self.conn.execute("SELECT 1 FROM nodes WHERE file=? LIMIT 1", (file,)).fetchone()
+        if not known:
+            raise ToolError("NOT_IN_BUILD_SET", "只能讀建置集內的檔案。")
+        start = max(1, int(start or 1))
+        end = min(int(end or start + 80), start + 199)
+        path = (self.repo / file).resolve()
+        if self.repo.resolve() not in path.parents:
+            raise ToolError("NOT_IN_BUILD_SET", "只能讀 repo 內的檔案。")
+        lines = read_text(path).splitlines()
+        return {"file": file, "start": start, "end": min(end, len(lines)),
+                "lines": [f"{n:>5}  {lines[n - 1]}" for n in range(start, min(end, len(lines)) + 1)]}
+
+    # ---------- web-facing ----------
+    def children(self, nid, limit=50, offset=0):
+        row = self.get_row(nid)
+        kind = row["kind"]
+        nodes, edges, extra = [], [], {}
+        more = False
+        if kind == "phase":
+            rows = self.conn.execute("SELECT * FROM dispatch WHERE phase=? ORDER BY seq LIMIT ? OFFSET ?",
+                                     (row["name"], limit + 1, offset)).fetchall()
+            more = len(rows) > limit
+            for r in rows[:limit]:
+                node = self.get_row(r["module"])
+                nodes.append({**self.brief(node), "seq": r["seq"], "fv": r["fv"]})
+                edges.append({"src": nid, "dst": node["id"], "kind": "contains", "confidence": "exact"})
+            # The UI marks where the phase starts and ends even before the last page is loaded.
+            span = self.conn.execute("SELECT COUNT(*) c, MIN(seq) lo, MAX(seq) hi FROM dispatch WHERE phase=?",
+                                     (row["name"],)).fetchone()
+            extra = {"total": span["c"]}
+            for key, seq in (("first", span["lo"]), ("last", span["hi"])):
+                hit = self.conn.execute("SELECT * FROM dispatch WHERE phase=? AND seq=?", (row["name"], seq)).fetchone()
+                if hit:
+                    extra[key] = {**self.brief(self.get_row(hit["module"])), "seq": hit["seq"], "fv": hit["fv"]}
+        else:
+            directions = {"module": [("out", ("entry", "depends_on"))],
+                          "library": [("out", ("entry",))],
+                          "function": [("out", ("calls", "calls_via_protocol", "registers", "installs", "locates",
+                                                "reads_pcd", "writes_pcd", "fp_assign", "uses_table"))],
+                          "table": [("in", ("uses_table",)), ("out", ("table_fn",))],
+                          "protocol": [("in", ("installs",)), ("out", ("implemented_by", "notify", "smi_handler")),
+                                       ("in", ("locates", "depends_on"))],
+                          "ppi": [("in", ("installs",)), ("out", ("implemented_by", "notify")), ("in", ("locates",))],
+                          "guid": [("in", ("installs",)), ("out", ("notify", "smi_handler")), ("in", ("locates",))],
+                          "event": [("out", ("notify",))], "smi": [("out", ("smi_handler",))],
+                          "pcd": [("in", ("reads_pcd", "writes_pcd"))]}.get(kind, [])
+            budget = limit
+            for direction, kinds in directions:
+                items, part_more = self.edges(nid, direction, kinds, limit=budget, offset=offset)
+                more = more or part_more
+                for e, n in items:
+                    nodes.append(self.brief(n))
+                    edge = {"src": e["src"], "dst": e["dst"], "kind": e["kind"], "confidence": e["confidence"]}
+                    if e["file"]:
+                        edge["at"] = f"{e['file']}:{e['line']}" if e["line"] else e["file"]
+                    if e["snippet"]:
+                        edge["code"] = e["snippet"]
+                    edges.append(edge)
+                budget = max(0, limit - len(nodes))
+                if not budget:
+                    more = True
+                    break
+        return {"node": self.brief(row), "nodes": nodes, "edges": edges, "more": more, "offset": offset + limit, **extra}
+
+    def search(self, q, limit=30):
+        q = (q or "").strip()
+        if len(q) < 2:
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM nodes WHERE name LIKE ? AND kind != 'phase' "
+            "ORDER BY (name = ? COLLATE NOCASE) DESC, length(name) LIMIT ?", (f"%{q}%", q, limit)).fetchall()
+        out = [self.brief(r) for r in rows]
+        if len(out) < limit:
+            for r in self.conn.execute(
+                    "SELECT s.node, s.line, s.text FROM strings s WHERE s.text LIKE ? LIMIT ?",
+                    (f"%{q}%", limit - len(out))):
+                out.append({**self.brief(self.get_row(r["node"])), "string": f"L{r['line']}: {r['text']}"})
+        return out
+
+    def stats(self):
+        meta = {r["key"]: json.loads(r["value"]) if r["key"] != "fts" else r["value"]
+                for r in self.conn.execute("SELECT key, value FROM meta")}
+        counts = {r["kind"]: r["c"] for r in self.conn.execute("SELECT kind, COUNT(*) c FROM nodes GROUP BY kind")}
+        edges = {r["kind"]: r["c"] for r in self.conn.execute("SELECT kind, COUNT(*) c FROM edges GROUP BY kind")}
+        unresolved = {r["reason"]: r["c"] for r in self.conn.execute(
+            "SELECT reason, COUNT(*) c FROM unresolved GROUP BY reason")}
+        sample = [dict(r) for r in self.conn.execute("SELECT * FROM unresolved LIMIT 20")]
+        return {"platform": self.platform["name"], "createdAt": meta.get("createdAt"), "gitHead": meta.get("gitHead"),
+                "seconds": meta.get("seconds"), "nodes": counts, "edges": edges, "unresolved": unresolved,
+                "unresolvedSample": sample, "warnings": meta.get("warnings", [])[:20]}

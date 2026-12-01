@@ -1,0 +1,11 @@
+MODULE_NAME = PlatPei
+MODULE_FILE = PlatPei.inf
+MODULE_DIR = $(WORKSPACE)/PlatformA/PlatPei
+MODULE_RELATIVE_DIR = PlatformA/PlatPei
+ARCH = IA32
+WORKSPACE = C:\nowhere
+BIN_DIR = $(BUILD_DIR)\IA32
+STATIC_LIBRARY_FILES =  \
+    $(OUTPUT_DIR)\self.lib
+
+all: mbuild

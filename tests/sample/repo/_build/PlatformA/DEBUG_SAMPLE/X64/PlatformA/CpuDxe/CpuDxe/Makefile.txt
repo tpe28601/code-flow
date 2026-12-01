@@ -1,0 +1,12 @@
+MODULE_NAME = CpuDxe
+MODULE_FILE = CpuDxe.inf
+MODULE_DIR = $(WORKSPACE)/PlatformA/CpuDxe
+MODULE_RELATIVE_DIR = PlatformA/CpuDxe
+ARCH = X64
+WORKSPACE = C:\nowhere
+BIN_DIR = $(BUILD_DIR)\X64
+STATIC_LIBRARY_FILES =  \
+    $(BIN_DIR)\MdePkg\Library\BaseLib\BaseLib\OUTPUT\BaseLib.lib \
+    $(OUTPUT_DIR)\self.lib
+
+all: mbuild
