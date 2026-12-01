@@ -305,7 +305,11 @@
   }
 
   function remember(snap) {
-    history.push(snap || snapshot());
+    snap = snap || snapshot();
+    // An empty canvas recorded twice in a row would just cost one more Undo press.
+    var last = history[history.length - 1];
+    if (!snap.els.length && last && !last.els.length) { return; }
+    history.push(snap);
     if (history.length > HISTORY_MAX) { history.shift(); }
     redoHistory.length = 0;
     updateButtons();
@@ -772,7 +776,12 @@
       renderCrumbs();
     }
     var preview = state.preview && state.preview.id === id ? state.preview : null;
-    select(id, preview, { keepPath: true });
+    if (state.selected === id) {
+      // A double click arrives as two clicks first: the node is already shown, don't load it again.
+      state.keepPath = true;
+      highlightCrumb();
+      setInspectorOpen(true);
+    } else { select(id, preview, { keepPath: true }); }
     centerNode(cy.getElementById(id));
     if (shortened) { $('crumbs').querySelectorAll('button[data-id]')[index].focus({ preventScroll: true }); }
   }
