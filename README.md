@@ -3,8 +3,9 @@
 把一個 BIOS（EDK2）平台**實際建置**的程式，整理成一份開機流程資料庫（SQLite），提供：
 
 - **網頁流程圖**：沿著 SEC → PEI → DXE → BDS 展開模組、函式、Protocol／PPI 和 Event callback。「SMM 模式」可另外查看系統管理模式的模組和 SMI handler。單擊選取，雙擊（或 Enter）展開下游；細節面板（空白鍵）有「展開上游」、關係清單、無法解析的呼叫。搜尋結果點一下就加入畫布並接上相關節點。網址會帶目前畫面，可以直接貼給同事；畫布上的操作都可用「復原」還原。
+- **Log 播放器**：網頁上按「Log」貼上或開啟 DEBUG 序列埠 log，每一行會對回印出它的函式（檔案:行號），用 ↑／↓ 逐行切換，畫布同步標出目前跑到哪、從開機階段一路走到這裡的路徑；有 ASSERT 時直接跳到那一行。
 - **MCP server**：給 OpenCode 等 code agent 查詢，依問題單找到正確的 code，不會跑到其他平台的副本。
-- **CLI**：建索引、查詢、匯入開機 log。
+- **CLI**：建索引、查詢、匯入開機 log、把 log 對回程式碼。
 
 只用 Python 3.10+ 標準函式庫，完全離線。網頁圖形用 Cytoscape.js＋dagre（MIT，已放在 `ui/vendor/`）。
 
@@ -50,6 +51,14 @@ Run-CLI.bat platform-add --name PlatformA ... --define "SILICON_PKG_DEC=Silicon/
 Run-CLI.bat import-bootlog --platform PlatformA C:\logs\boot.log
 ```
 
+查 log 每一行是哪個函式印的（網頁的 Log 面板用同一套比對）：
+
+```bat
+Run-CLI.bat map-log --platform PlatformA C:\logs\boot.log
+```
+
+比對方式：索引裡的 debug 字串轉成比對規則（`%a %r %x %d` 等換成萬用字元），同一段文字出現在好幾處時，依當時正在載入的模組（`Loading driver X.efi`）、行裡的函式名稱來判斷，其他可能列為候選。需要 DEBUG build 的 log；沒有印字的位置（例如當機前最後一段）只能停在最後一行有對到的地方。
+
 ## 接到 OpenCode（MCP）
 
 ```bat
@@ -92,6 +101,7 @@ opencode mcp add --global
 | `trace` | 兩個函式之間的路徑 |
 | `boot_position` | 模組在 dispatch 順序的位置 |
 | `read_code` | 讀建置集內的原始碼（一次最多 200 行） |
+| `map_log` | 貼一段 DEBUG log，回傳每一行是哪個函式、哪一行印的（含候選與是否確定） |
 | `index_stats` | 索引統計、無法解析項目、警告 |
 
 ## 連線的信心等級

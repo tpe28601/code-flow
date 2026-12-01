@@ -72,6 +72,8 @@
             <button class="tb-seg__btn" type="button" data-phase="DXE" aria-pressed="false">DXE</button>
             <button class="tb-seg__btn" type="button" data-phase="BDS" aria-pressed="false">BDS</button>
           </div>
+          <button id="btn-log" class="tb-btn tb-btn--sm" type="button" aria-pressed="false" aria-controls="log-panel"
+            title="貼上開機 log，逐行看每一行是哪裡印的">Log</button>
           <button class="tb-btn tb-btn--sm" type="button" data-phase="SMM" aria-pressed="false"
             aria-label="SMM（系統管理模式）" title="跳到系統管理模式的模組清單；Shift＋點選＝只看 SMM">SMM 模式</button>
         </div>
@@ -151,6 +153,31 @@
           <div id="detail-content" aria-live="polite"></div>
         </aside>
       </div>
+      <section id="log-panel" class="cf-log" aria-label="開機 log 對照" hidden>
+        <div class="cf-log-head">
+          <strong>開機 Log</strong>
+          <span id="log-stats" class="tb-small tb-muted"></span>
+          <span class="tb-spacer"></span>
+          <label class="cf-inline tb-small"><input type="checkbox" id="log-only">只看對到的行</label>
+          <label class="cf-inline tb-small" title="取消時，畫布只留目前這一行的路徑"><input type="checkbox" id="log-keep" checked>保留走過的路徑</label>
+          <button id="log-prev" class="tb-btn tb-btn--sm" type="button" title="上一行（↑）" disabled>▲</button>
+          <button id="log-next" class="tb-btn tb-btn--sm" type="button" title="下一行（↓）" disabled>▼</button>
+          <button id="log-load" class="tb-btn tb-btn--sm" type="button">開啟檔案…</button>
+          <button id="log-paste" class="tb-btn tb-btn--sm" type="button">貼上</button>
+          <input id="log-file" type="file" accept=".log,.txt,text/plain" hidden>
+          <button id="log-close" class="tb-btn tb-btn--sm" type="button" aria-label="關閉 log 面板">×</button>
+        </div>
+        <div id="log-input-box" class="cf-log-input" hidden>
+          <textarea id="log-input" class="tb-input" rows="5" placeholder="把開機（serial／DEBUG）log 貼在這裡"></textarea>
+          <div class="cf-log-input-actions">
+            <button id="log-apply" class="tb-btn tb-btn--sm tb-btn--primary" type="button">開始對照</button>
+            <button id="log-cancel" class="tb-btn tb-btn--sm" type="button">取消</button>
+          </div>
+        </div>
+        <div id="log-alt" class="cf-log-alt tb-small" hidden></div>
+        <div id="log-empty" class="cf-log-empty tb-muted">開啟或貼上一份 DEBUG 開機 log。之後用 ↑ ↓ 一行一行看，畫布會標出那一行是哪個函式印的，以及從開機階段走到那裡的路徑。</div>
+        <div id="log-view" class="cf-log-view" tabindex="0" role="listbox" aria-label="log 內容" hidden><div id="log-rows"></div></div>
+      </section>
       <nav id="crumbs" class="cf-crumbs" aria-label="目前路徑"></nav>
     </main>
   </div>

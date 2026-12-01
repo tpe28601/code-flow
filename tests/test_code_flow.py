@@ -1307,7 +1307,7 @@ class WebTests(Base):
                                3: ("load", "CpuDxe"), 5: ("string", "InitializeCpu"),
                                6: ("assert", "UseMemoryManager")})
         cpu = next(item for item in data["lines"] if item["n"] == 5)
-        self.assertEqual((cpu["at"], cpu["sure"]), ("PlatformA/CpuDxe/CpuDxe.c:23", True))
+        self.assertEqual((cpu["at"], cpu["sure"], cpu["phase"]), ("PlatformA/CpuDxe/CpuDxe.c:23", True, "DXE"))
         self.assertEqual((data["total"], data["matched"]), (6, 5))
 
     def test_children_pages_cross_relationship_groups_without_skipping(self):

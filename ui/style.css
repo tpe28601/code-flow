@@ -202,3 +202,32 @@ body.cf-no-left .cf-body, body.cf-max .cf-body { grid-template-columns: minmax(0
 .cf-unresolved summary { cursor: pointer; }
 .cf-conf-help { margin: 4px 0; padding: 6px 8px; border-radius: var(--tb-radius-sm); background: var(--tb-surface-2); }
 .cf-conf-guess { border-left: 3px solid var(--cf-mark, var(--tb-accent)); }
+
+/* 開機 log 對照面板：在畫布下方，和畫布上下並排 */
+.cf-log { flex: none; height: var(--cf-log-h, 34vh); min-height: 150px; display: flex; flex-direction: column; border-top: 1px solid var(--tb-border); background: var(--tb-surface); }
+.cf-log-head { display: flex; flex-wrap: wrap; gap: var(--tb-space-2); align-items: center; padding: 4px var(--tb-space-3); border-bottom: 1px solid var(--tb-border); }
+.cf-log-head label { gap: 4px; }
+.cf-log-input { padding: var(--tb-space-2) var(--tb-space-3); display: grid; gap: var(--tb-space-2); }
+.cf-log-input textarea { width: 100%; font-family: var(--tb-mono); font-size: var(--tb-fs-xs); resize: vertical; }
+.cf-log-input-actions { display: flex; gap: var(--tb-space-2); }
+.cf-log-alt { padding: 3px var(--tb-space-3); border-bottom: 1px solid var(--tb-border); background: var(--tb-surface-2); }
+.cf-log-alt button { background: none; border: 0; padding: 0 4px; color: var(--tb-accent); cursor: pointer; font: inherit; }
+.cf-log-alt button .cf-sub { display: inline; color: var(--tb-muted); }
+.cf-log-empty { padding: var(--tb-space-3); font-size: var(--tb-fs-sm); }
+.cf-log-view { flex: 1; min-height: 0; overflow: auto; position: relative; font-family: var(--tb-mono); font-size: 12px; outline: none; }
+.cf-log-view:focus-visible { box-shadow: inset 0 0 0 2px var(--tb-accent); }
+#log-rows { box-sizing: border-box; }
+.cf-log-row { height: 20px; line-height: 20px; display: flex; gap: 8px; padding: 0 var(--tb-space-3) 0 4px; white-space: nowrap; cursor: pointer; border-left: 3px solid transparent; }
+.cf-log-row:hover { background: var(--tb-surface-2); }
+.cf-log-row.cf-on { background: color-mix(in srgb, var(--tb-accent) 18%, transparent); border-left-color: var(--tb-accent); }
+.cf-log-num { flex: none; width: 5.5ch; text-align: right; color: var(--tb-muted); }
+.cf-log-mark { flex: none; width: 1.4ch; text-align: center; }
+.cf-log-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cf-log-to { flex: none; max-width: 42%; overflow: hidden; text-overflow: ellipsis; color: var(--tb-muted); font-family: var(--tb-font); font-size: var(--tb-fs-xs); }
+.cf-log-none .cf-log-text { color: var(--tb-muted); }
+.cf-log-load .cf-log-mark { color: var(--cf-module); }
+.cf-log-string .cf-log-mark { color: var(--cf-function); }
+.cf-log-assert { color: var(--cf-smi, #c22); font-weight: 600; }
+.cf-log-guess .cf-log-mark { opacity: .55; }
+body.cf-max .cf-log { --cf-log-h: 30vh; }
+@media (max-width: 700px) { .cf-log { --cf-log-h: 40vh; } .cf-log-to { display: none; } }

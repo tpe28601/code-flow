@@ -167,9 +167,15 @@ class Matcher:
             return (0 if module and mod == module else 1, 0 if name.lower() in words else 1, -literal,
                     0 if phase and ph == phase else 1, node)
         sites.sort(key=rank)
-        top = rank(sites[0])[:4]
-        tied = [site for item, site in ((i, i[1]) for i in sites) if rank(item)[:4] == top]
-        return sites[0][1], tied, [site for _, site in sites]
+        # One function can print the same text from two places: list each function once (its best site).
+        unique, seen = [], set()
+        for item in sites:
+            if item[1][0] not in seen:
+                seen.add(item[1][0])
+                unique.append(item)
+        top = rank(unique[0])[:4]
+        tied = [site for item, site in ((i, i[1]) for i in unique) if rank(item)[:4] == top]
+        return unique[0][1], tied, [site for _, site in unique]
 
 
 def matcher_for(conn, db_file):
@@ -188,7 +194,7 @@ def matcher_for(conn, db_file):
 
 
 def map_lines(matcher, lines):
-    """-> list of dicts for the lines that point somewhere, plus the module context they ran in."""
+    """-> list of dicts for the lines that point somewhere, plus the module and phase they ran in."""
     out, module, phase, seen = [], "", "", set()
     for number, raw in enumerate(lines[:MAX_LINES], 1):
         text = raw.rstrip("\r\n")
@@ -206,19 +212,19 @@ def map_lines(matcher, lines):
                 seen.add(mid)
                 module = mid
                 phase = matcher.module_phase.get(mid) or phase
-                out.append({"n": number, "kind": "load", "id": mid, "module": mid})
+                out.append({"n": number, "kind": "load", "id": mid, "module": mid, "phase": phase})
                 continue
         found = ASSERT_AT.search(text)
         if found and "ASSERT" in text:
             fid = matcher.assert_site(found[2], int(found[3]))
             if fid:
-                out.append({"n": number, "kind": "assert", "id": fid, "module": module,
+                out.append({"n": number, "kind": "assert", "id": fid, "module": module, "phase": phase,
                             "line": int(found[3]), "expr": found[4].strip()[:200]})
                 continue
         hit = matcher.match_line(text, module, phase)
         if hit:
             site, tied, ranked = hit
-            item = {"n": number, "kind": "string", "id": site[0], "module": module, "line": site[2]}
+            item = {"n": number, "kind": "string", "id": site[0], "module": module, "phase": phase, "line": site[2]}
             if len(ranked) > 1:
                 # sure = the first choice is the only one that fits the running module equally well
                 item["sure"] = len(tied) == 1 and (not module or site[3] == module)
