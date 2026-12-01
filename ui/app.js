@@ -349,6 +349,16 @@
       stepY = 84;
       firstY = Math.max((56 - pan.y) / zoom, center.y - stepY * Math.min(2, Math.floor((fresh.length - 1) / cols)));
     }
+    // When the block of new nodes would land on drawn nodes (a busy canvas), move the whole block to the
+    // right of them instead of scattering the children down the page.
+    var rows = Math.ceil(fresh.length / cols), lastY = firstY + (rows - 1) * stepY * dy;
+    var bandTop = Math.min(firstY, lastY) - stepY / 2, bandBottom = Math.max(firstY, lastY) + stepY / 2;
+    for (var tries = 0; tries < 8; tries++) {
+      var x0 = start - stepX / 2, x1 = start + stepX * (cols - 1) + stepX / 2;
+      var blocking = occupied.filter(function (b) { return b.x2 > x0 && b.x1 < x1 && b.y2 > bandTop && b.y1 < bandBottom; });
+      if (!blocking.length) { break; }
+      start = Math.max.apply(null, blocking.map(function (b) { return b.x2; })) + stepX / 2 + 16;
+    }
     var slot = 0;
     fresh.forEach(function (node) {
       var box = node.boundingBox(), x, y, hit;
