@@ -36,6 +36,8 @@ def parser():
     add.add_argument("--fdf", help="Platform FDF (dispatch order by FV)")
     add.add_argument("--inf-list", help="INF list file or ai-index modules.md (when there is no build output)")
     add.add_argument("--packages-path", help="EDK2 PACKAGES_PATH, ';' separated (relative to repo or absolute)")
+    add.add_argument("--image-report", help="JSON report of what went into the flash image (FVs and their files); "
+                     "default: found by its shape in the build output folder")
     add.add_argument("--dsc", help="Platform DSC for $(MACRO) values (default: the .dsc next to the FDF)")
     add.add_argument("--define", action="append", default=[], metavar="NAME=VALUE",
                      help="Macro value, like build -D (repeatable); wins over the DSC")
@@ -109,7 +111,8 @@ def execute(args):
         return platforms.add(data, args.name, args.repo, args.build_dir, args.fdf, args.inf_list,
                              overwrite=getattr(args, "yes", False),
                              packages_path=getattr(args, "packages_path", None),
-                             dsc=getattr(args, "dsc", None), defines=getattr(args, "define", None))
+                             dsc=getattr(args, "dsc", None), defines=getattr(args, "define", None),
+                             image_report=getattr(args, "image_report", None))
     if command == "platforms":
         return platforms.list_all(data)
     if command == "platform-remove":

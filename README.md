@@ -43,6 +43,8 @@ INF 的 `[Packages]` 用巨集寫 DEC 路徑（例如 `$(PLATFORM_PACKAGE)/Platf
 Run-CLI.bat platform-add --name PlatformA ... --define "SILICON_PKG_DEC=Silicon/ChipPkg/SiPkg.dec" --yes
 ```
 
+建置輸出資料夾裡若有映像內容報告（列出每個 FD／FV 收了哪些檔案 GUID 的 JSON，頂層有 `fds`，每個 FV 有 `name`、`parent`、`fileList`），index 會自動依內容找到並使用，也可用 `--image-report <檔案>` 指定：沒進映像的模組（例如被 FDF 的 `!if` 排除）不列入索引，模組的 FV 與順序依映像。對到的模組少於三分之一時視為不是這個建置的報告，不套用並列在 warnings。
+
 沒有 Build 輸出時，可用 `--inf-list <檔案>`：每行一個 INF（`Pkg/X/X.inf` 或 `Pkg/X/X.inf|X64`），或直接給 ai-index 的 `modules.md`（取 `Y`／`Y*` 的模組）。
 
 有 DEBUG build 的序列埠 log 時，可匯入實際的 dispatch 順序：
@@ -57,7 +59,7 @@ Run-CLI.bat import-bootlog --platform PlatformA C:\logs\boot.log
 Run-CLI.bat map-log --platform PlatformA C:\logs\boot.log
 ```
 
-比對方式：索引裡的 debug 字串轉成比對規則（`%a %r %x %d` 等換成萬用字元），同一段文字出現在好幾處時，依當時正在載入的模組（`Loading driver X.efi`）、行裡的函式名稱來判斷，其他可能列為候選。需要 DEBUG build 的 log；沒有印字的位置（例如當機前最後一段）只能停在最後一行有對到的地方。
+大份 log（數 MB、數十萬行）網頁會分段比對並顯示進度；單次上限 24 MB、30 萬行。比對方式：索引裡的 debug 字串轉成比對規則（`%a %r %x %d` 等換成萬用字元），同一段文字出現在好幾處時，依當時正在載入的模組（`Loading driver X.efi`）、行裡的函式名稱來判斷，其他可能列為候選。需要 DEBUG build 的 log；沒有印字的位置（例如當機前最後一段）只能停在最後一行有對到的地方。
 
 ## 接到 OpenCode（MCP）
 
@@ -122,7 +124,7 @@ opencode mcp add --global
 - Protocol 實作表依 `.Member = Fn` 的名稱對應；照順序寫的初始化列表只有欄位數完全相符才用。巢狀成員 `X->A.B` 依完整路徑解析。綁定到 Protocol 的呼叫只找 install 該 GUID 的模組；萬用 stub、掛勾、只填少數成員的物件不當成實作；私有結構借用 Protocol 的成員型別、或整個嵌了一份 Protocol 時，只有該結構的物件真的交出去（install／PPI 描述符／回傳／`*Out = &Dev->PciIo`）才當成實作；呼叫端自己連結的實作優先。
 - 成員呼叫 `X->Member(...)` 找不到綁定的 Protocol 時，才用「哪裡把函式指派給 `.Member`」來猜；`X` 的宣告型別看得出來時，只接受同型別的指派（避免 Allocate、Free 這類同名成員亂連），否則記成 `member_type_mismatch`。
 - `gST->ConOut／ConIn／StdErr` 和 `gST->Console*Handle` 上的介面只連 console splitter 的實作；`mDevs[常數].Ptr->X ()` 只連寫進那個索引的物件。
-- PEI／SEC 與 DXE／SMM／BDS 之間不互連成員實作；不會被連結的函式庫函式裡的註冊，以及藏在「沒人 install 的 protocol」判斷式裡的註冊，都會移除；從未被設定的檔案層級指標（`STATIC`，或只有這個檔案用到的）不產生呼叫；跨行的 `#if … \` 條件會接起來求值，只在條件下定義的衍生巨集會依它的條件判斷。
+- PEI／SEC 與 DXE／SMM／BDS 之間不互連成員實作；註冊宿主要從模組進入點、函式庫建構子或 protocol／表格等來源出發，沿已編譯程式碼提到的名稱可達，否則它的註冊（連結時會被丟掉）移除；藏在「沒人 install 的 protocol」判斷式裡的註冊，都會移除；從未被設定的檔案層級指標（`STATIC`，或只有這個檔案用到的）不產生呼叫；跨行的 `#if … \` 條件會接起來求值，只在條件下定義的衍生巨集會依它的條件判斷。
 - `STATIC` 函式只連同一個 .c 的呼叫者；呼叫名稱是參數或區域變數（函式指標）時不連同名函式。
 - 資料表（有初始值的全域陣列／結構）會連 `uses_table`（哪些函式用到它）和 `table_fn`（表裡列了哪些函式）。
 - INF `[Sources]` 在 INF 旁邊找不到時，會依 PACKAGES_PATH 每個根目錄找同一個相對路徑；還是找不到會列在 warnings。

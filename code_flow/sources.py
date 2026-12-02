@@ -7,6 +7,7 @@ Providers, best first:
      or an ai-index `modules.md` (rows marked Y / Y*).
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -224,3 +225,59 @@ def phase_of(module_type, name=""):
     if module_type == "DXE_DRIVER" and re.search(r"bds", name, re.I):
         return "BDS"
     return PHASE_OF_TYPE.get(module_type, "")
+
+
+# ---------- image content report ----------
+# Some build systems write, next to the build output, a JSON report of what really went into the flash
+# image: `{"fds": [{"name", "fvs": [{"name", "parent", "fileList": [{"guid", "name", ...}]}],
+# "fvsOutside": [...]}]}`. Modules that are built but not in the image never run on this platform.
+
+GUID_TEXT = re.compile(r"^[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$")
+
+
+def parse_image_report(path):
+    """-> {"fvs": [(fv, parent)], "files": [(fv, GUID, name)] in image order, "outside": set(GUID)} or None."""
+    try:
+        data = json.loads(read_text(Path(path)).lstrip("﻿"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("fds"), list):
+        return None
+    fvs, files, outside = [], [], set()
+    for fd in data["fds"]:
+        if not isinstance(fd, dict):
+            continue
+        for key, inside in (("fvs", True), ("fvsOutside", False)):
+            for fv in fd.get(key) or ():
+                if not isinstance(fv, dict) or not isinstance(fv.get("fileList"), list):
+                    continue
+                name = str(fv.get("name") or "").upper()
+                if inside:
+                    fvs.append((name, str(fv.get("parent") or "").upper()))
+                for f in fv["fileList"]:
+                    guid = str((f or {}).get("guid") or "")
+                    if not GUID_TEXT.match(guid):
+                        continue
+                    if inside:
+                        files.append((name, guid.upper(), str(f.get("name") or "")))
+                    else:
+                        outside.add(guid.upper())
+    if not files:
+        return None
+    return {"fvs": fvs, "files": files, "outside": outside - {g for _, g, _ in files}}
+
+
+def find_image_report(build_dir, limit_mb=32):
+    """The image report in the build output folder (found by its shape, not its file name)."""
+    folder = Path(build_dir)
+    if not folder.is_dir():
+        return None
+    for path in sorted(folder.glob("*.json")):
+        try:
+            if path.stat().st_size > limit_mb * 1024 * 1024:
+                continue
+        except OSError:
+            continue
+        if parse_image_report(path):
+            return path
+    return None

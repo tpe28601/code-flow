@@ -28,6 +28,8 @@ PHASE_HINT = (("DXE IPL Entry", "DXE"), ("Loading driver", "DXE"), ("Loading PEI
 MIN_LITERAL = 6          # literal characters a pattern needs before it may claim a line
 MAX_CANDIDATES = 5
 MAX_LINES = 300000
+MAX_MATCH_CHARS = 1000   # a line longer than this (a hex dump) is matched on its start only
+MEMO_SIZE = 50000
 
 _cache = {}
 _cache_lock = threading.Lock()
@@ -58,10 +60,11 @@ def to_pattern(text):
     words += WORD.findall(chunk)
     if literal < MIN_LITERAL or not words:
         return None
-    # The longest whitespace-free piece of literal text: a cheap substring test before the regex.
-    pieces = [p for chunk in SPEC.split(text) if chunk for p in chunk.split()]
-    probe = max(pieces, key=len).lower() if pieces else ""
-    return "".join(parts), literal, [w.lower() for w in words], probe
+    # Every whitespace-free piece of literal text must be in the line: cheap substring tests that skip
+    # most regex searches (a long log runs ~25 candidate formats per line otherwise).
+    pieces = sorted({p.lower() for chunk in SPEC.sub("\0", text).split("\0") for p in chunk.split() if len(p) > 1},
+                    key=len, reverse=True)
+    return "".join(parts), literal, [w.lower() for w in words], tuple(pieces)
 
 
 def literal_regex(chunk):
@@ -150,7 +153,7 @@ class Matcher:
         lower, found = text.lower(), {}
         for word in words:
             for source in self.index.get(word, ()):
-                if source in found or self.formats[source]["probe"] not in lower:
+                if source in found or not all(p in lower for p in self.formats[source]["probe"]):
                     continue
                 if self.regex(source).search(text):
                     found[source] = self.formats[source]["literal"]
@@ -193,18 +196,26 @@ def matcher_for(conn, db_file):
         return found
 
 
-def map_lines(matcher, lines):
-    """-> list of dicts for the lines that point somewhere, plus the module and phase they ran in."""
-    out, module, phase, seen = [], "", "", set()
-    for number, raw in enumerate(lines[:MAX_LINES], 1):
+def map_lines(matcher, lines, first=1, state=None):
+    """-> (list of dicts for the lines that point somewhere, state). `first` is the number of lines[0] and
+    `state` the running module / phase a previous chunk ended with, so a long log can go in pieces."""
+    state = state or {}
+    out, module, phase = [], state.get("module", ""), state.get("phase", "")
+    seen = set(state.get("seen") or ())
+    memo = {}
+    for number, raw in enumerate(lines, first):
+        if number > MAX_LINES:
+            break
         text = raw.rstrip("\r\n")
         if not text.strip():
             continue
+        if len(text) > MAX_MATCH_CHARS:
+            text = text[:MAX_MATCH_CHARS]
         for hint, value in PHASE_HINT:
             if hint in text:
                 phase = value
                 break
-        load = bootlog.NAME.search(text) or bootlog.GUID.search(text)
+        load = "loading" in text.lower() and (bootlog.NAME.search(text) or bootlog.GUID.search(text))
         if load:
             word = load[1].lower()
             mid = matcher.module_for(load[2], "PEI" if word == "peim" else "SMM" if "mm" in word else "DXE", seen)
@@ -214,14 +225,21 @@ def map_lines(matcher, lines):
                 phase = matcher.module_phase.get(mid) or phase
                 out.append({"n": number, "kind": "load", "id": mid, "module": mid, "phase": phase})
                 continue
-        found = ASSERT_AT.search(text)
-        if found and "ASSERT" in text:
+        found = "ASSERT" in text and ASSERT_AT.search(text)
+        if found:
             fid = matcher.assert_site(found[2], int(found[3]))
             if fid:
                 out.append({"n": number, "kind": "assert", "id": fid, "module": module, "phase": phase,
                             "line": int(found[3]), "expr": found[4].strip()[:200]})
                 continue
-        hit = matcher.match_line(text, module, phase)
+        # Real logs repeat lines (polling, per-core output): the same text in the same context maps the same.
+        key = (text, module, phase)
+        if key in memo:
+            hit = memo[key]
+        else:
+            hit = matcher.match_line(text, module, phase)
+            if len(memo) < MEMO_SIZE:
+                memo[key] = hit
         if hit:
             site, tied, ranked = hit
             item = {"n": number, "kind": "string", "id": site[0], "module": module, "phase": phase, "line": site[2]}
@@ -233,4 +251,4 @@ def map_lines(matcher, lines):
             else:
                 item["sure"] = True
             out.append(item)
-    return out
+    return out, {"module": module, "phase": phase, "seen": sorted(seen)}

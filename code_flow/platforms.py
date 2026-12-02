@@ -43,14 +43,15 @@ def parse_defines(items):
 
 
 def add(data, name, repo, build_dir=None, fdf=None, inf_list=None, overwrite=False, packages_path=None,
-        dsc=None, defines=None):
+        dsc=None, defines=None, image_report=None):
     repo = Path(repo).expanduser().resolve()
     if not repo.is_dir():
         raise ToolError("REPO_NOT_FOUND", f"找不到 repo 資料夾：{repo}")
     if not build_dir and not inf_list:
         raise ToolError("NO_SOURCE", "需要 --build-dir（Build 輸出）或 --inf-list（INF 清單檔）其中一個。")
     record = {"name": valid_name(name), "repo": str(repo), "limits": dict(DEFAULT_LIMITS)}
-    for key, value in (("buildDir", build_dir), ("fdf", fdf), ("infList", inf_list), ("dsc", dsc)):
+    for key, value in (("buildDir", build_dir), ("fdf", fdf), ("infList", inf_list), ("dsc", dsc),
+                       ("imageReport", image_report)):
         if value:
             path = Path(value).expanduser()
             path = path if path.is_absolute() else repo / path

@@ -111,7 +111,8 @@ class Api:
                                    body.get("fdf") or None, body.get("infList") or None,
                                    overwrite=body.get("confirm") is True,
                                    packages_path=body.get("packagesPath") or None,
-                                   dsc=body.get("dsc") or None, defines=body.get("defines") or None)
+                                   dsc=body.get("dsc") or None, defines=body.get("defines") or None,
+                                   image_report=body.get("imageReport") or None)
             return 200, {"ok": True, "platform": record}
         if method == "POST" and path == "/api/index":
             return 200, {"ok": True, "job": self.job.start(body.get("platform"))}
@@ -149,7 +150,11 @@ class Api:
         if method == "GET" and path == "/api/trace":
             return 200, {"ok": True, **flow.trace(q.get("from", ""), q.get("to", ""))}
         if method == "POST" and path == "/api/logmap":
-            return 200, {"ok": True, **flow.map_log(body.get("text"))}
+            first = body.get("first", 1)
+            if not isinstance(first, int) or isinstance(first, bool) or first < 1:
+                raise HttpError(400, "INVALID_ARGUMENTS", "first 必須是正整數。")
+            return 200, {"ok": True, **flow.map_log(body.get("text"), compact=bool(body.get("compact", True)),
+                                                    first=first, state=body.get("state"))}
         if method == "GET" and path == "/api/stats":
             return 200, {"ok": True, "stats": flow.stats()}
         raise HttpError(404, "NOT_FOUND", "沒有這個 API。")

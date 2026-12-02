@@ -215,8 +215,11 @@ def scan_defines(text, facts, header=True, includes=None):
             continue
         m = UNDEF_LINE.match(line)
         if m:
+            # Kept with its conditions (#73): an `#undef` in a dead branch does nothing, and one of a name
+            # that is never defined does nothing either. The lookup decides.
             fact = facts.setdefault(m[1], {"values": set(), "poison": False, "commented": False})
-            fact["poison"] = fact["hard"] = True
+            fact.setdefault("undefs", []).append(
+                [list(ch) for s, ch in zip(stack, chains) if s != first or s[0] != "ifndef"])
 
 
 def guid_kind(name, decinfo):
@@ -466,6 +469,7 @@ class Indexer:
             rec.update(id=mid, info=info)
             seen[key] = rec
             self.modules[mid] = rec
+        image_filtered = self.apply_image_report()
         # Library links: Makefile STATIC_LIBRARY_FILES when present, else by library class.
         by_class = defaultdict(list)
         for rec in self.modules.values():
@@ -477,6 +481,18 @@ class Indexer:
                                  if (str(l["inf"]).lower(), l["arch"]) in seen]
             else:
                 rec["libIds"] = self.libs_by_class(rec, by_class)
+        if image_filtered and any(rec.get("libs") is not None for rec in self.modules.values()):
+            # Libraries that only the dropped modules linked are not in the image either (#76).
+            linked, todo = set(), [lib for rec in self.modules.values() if not rec["info"]["libraryClass"]
+                                   for lib in rec["libIds"]]
+            while todo:
+                lib = todo.pop()
+                if lib not in linked:
+                    linked.add(lib)
+                    todo.extend(self.modules[lib]["libIds"])
+            for mid in [m for m, rec in self.modules.items() if rec["info"]["libraryClass"] and m not in linked]:
+                del self.modules[mid]
+                self.stats["image.libraries_unused"] += 1
         # A library resolves its own calls against the libraries linked next to it.
         co_linked = defaultdict(set)
         for rec in self.modules.values():
@@ -555,6 +571,49 @@ class Indexer:
             self.prebuilt_libs = names
         self.stats["modules"] = sum(1 for r in self.modules.values() if not r["info"]["libraryClass"])
         self.stats["libraries"] = len(self.modules) - self.stats["modules"]
+
+    def apply_image_report(self):
+        """Keep only the modules the flash image really holds (#76). The report also gives each module's FV
+        and its place in it, which stage_dispatch uses as the boot order."""
+        self.image = None
+        path = self.p.get("imageReport") or (sources.find_image_report(self.p["buildDir"]) if self.p.get("buildDir") else None)
+        if not path:
+            return False
+        report = sources.parse_image_report(path)
+        if not report:
+            self.warnings.append(f"映像內容報告讀不懂，沒有套用：{path}")
+            return False
+        by_guid, by_name = {}, {}
+        for index, (fv, guid, name) in enumerate(report["files"]):
+            by_guid.setdefault(guid, (index, fv))
+            if name:
+                by_name.setdefault(name.lower(), (index, fv))
+        drivers = [rec for rec in self.modules.values() if not rec["info"]["libraryClass"]]
+        place = {}
+        for rec in drivers:
+            guid = (rec["info"].get("guid") or "").upper()
+            hit = by_guid.get(guid) if guid else None
+            if hit is None and not guid:
+                hit = by_name.get(rec["info"]["name"].lower())
+            if hit is not None:
+                place[rec["id"]] = hit
+        self.stats["image.files"] = len(report["files"])
+        self.stats["image.modules_in_image"] = len(place)
+        if len(place) * 3 < len(drivers):
+            self.warnings.append(f"映像內容報告只對到 {len(place)}/{len(drivers)} 個模組，看起來不是這個建置的報告，沒有套用：{path}")
+            return False
+        dropped = [rec for rec in drivers if rec["id"] not in place]
+        for rec in dropped:
+            del self.modules[rec["id"]]
+        self.stats["image.modules_not_in_image"] = len(dropped)
+        if dropped:
+            outside = sum(1 for rec in dropped if (rec["info"].get("guid") or "").upper() in report["outside"])
+            names = sorted(rec["info"]["name"] for rec in dropped)
+            self.warnings.append(f"有建置但不在映像裡的模組 {len(dropped)} 個（其中 {outside} 個在映像外另外打包），"
+                                 "不列入索引：" + "、".join(names[:20]) + ("…" if len(names) > 20 else ""))
+        parents = dict(report["fvs"])
+        self.image = {"place": place, "parents": parents, "path": str(path)}
+        return True
 
     @property
     def macros(self):
@@ -744,6 +803,8 @@ class Indexer:
                     mine = facts.setdefault(name, {"values": set(), "poison": False, "commented": False})
                     mine["values"] |= f["values"]
                     mine["poison"] = mine["poison"] or f["poison"]
+                    if f.get("undefs"):
+                        mine.setdefault("undefs", []).extend(f["undefs"])
                     mine["commented"] = mine["commented"] or f["commented"]
                 continue
             try:
@@ -753,7 +814,7 @@ class Indexer:
         self._project_seen = set(facts) | flags
         defined, undefined = {}, set()
         for name, f in facts.items():
-            if f["poison"] or name in flags or name.startswith("MDE_CPU_"):
+            if f["poison"] or name in flags or name.startswith("MDE_CPU_") or (f.get("undefs") and f["values"]):
                 continue
             if f["values"]:
                 if len(f["values"]) == 1:
@@ -907,7 +968,7 @@ class Indexer:
         def lookup(name):
             if name in flags:
                 return ("value", flags[name]) if flags[name] is not None else ("defined",)
-            values, poison, commented, found = set(), False, False, False
+            values, poison, commented, found, undone = set(), False, False, False, False
             for facts, c in [(self.header_info(p)[0], c) for p, c in order] + [(own, False)]:
                 f = facts.get(name)
                 if not f:
@@ -916,6 +977,8 @@ class Indexer:
                 poison = poison or f["poison"] or (c and bool(f["values"]))
                 commented = commented or f["commented"]
                 values |= f["values"]
+                undone = undone or bool(f.get("undefs"))
+            poison = poison or (undone and bool(values))   # defined, and maybe #undef'd again
             if found and not poison and len(values) == 1:
                 v = next(iter(values))
                 return ("value", v) if v is not None else ("defined",)
@@ -976,12 +1039,13 @@ class Indexer:
                 return cache[name]
             cache[name] = None    # a macro whose condition names itself stays unknown
             values, poison, commented, found = set(), False, False, False
-            hard, conds = False, []
+            hard, conds, undefs = False, [], []
             for facts, cond in files:
                 f = facts.get(name)
                 if not f:
                     continue
                 found = True
+                undefs.extend(f.get("undefs", ()))
                 commented = commented or f["commented"]
                 if f["poison"] or (cond and f["values"]):
                     poison = True
@@ -1025,6 +1089,17 @@ class Indexer:
                 answer = ("undefined",)   # no #define anywhere in the repo's build set, no -D: always 0
             else:
                 answer = None
+            if undefs and answer is not None and answer != ("undefined",):
+                # It is defined somewhere: an `#undef` that may be compiled makes it unknown.
+                if depth[0] >= 8:
+                    answer = None
+                else:
+                    depth[0] += 1
+                    try:
+                        if not all(chain_value(c, known) is False for c in undefs):
+                            answer = None
+                    finally:
+                        depth[0] -= 1
             cache[name] = answer
             return answer
 
@@ -1761,8 +1836,12 @@ class Indexer:
                         if len(targets) == 1:
                             register(module, var, g["type"], path + [member], targets[0], False, g["file"], g["line"])
                             level.append(targets[0])
-                        elif name:
-                            consts[member] = name
+                        else:
+                            # Constants are often all-caps macros (`FEATURE_IFACE_X_GUID`), which
+                            # last_ident() skips as function names: keep them for the guard (#75).
+                            const = name or ([t for t in IDENT_RE.findall(value or "") if t not in NOT_FUNC] or [""])[-1]
+                            if const:
+                                consts[member] = const
                     for target in level:
                         # The object's constant fields (`Interface = SD_INTERFACE_GUID`), for guards (#67).
                         self.fn_consts[target].update(consts)
@@ -2070,9 +2149,57 @@ class Indexer:
             return impls if len(impls) <= self.limit_names else set()
         return set()
 
+    def console_taint(self):
+        """Interfaces opened on gST->Console*Handle, followed across functions (#65): `H = gST->ConsoleInHandle;
+        HandleProtocol (H, &Guid, (VOID **) &gTextInEx);` in one function taints gTextInEx for every function of
+        the module; when the output is the function's own `OUT VOID **Out` parameter, whatever its callers
+        pass there is tainted too. Read straight from the source, so a call the rule table missed still counts."""
+        if not hasattr(self, "console_vars"):
+            self.console_vars = defaultdict(set)
+        handles = "|".join(CONSOLE_HANDLES)
+        outs = defaultdict(set)    # function name -> parameter indexes that receive a console interface
+        for fid, fn in self.fn_info.items():
+            lines = self.raw_lines.get(fn.get("file"), [])
+            if not fn.get("line") or not lines:
+                continue
+            body = "\n".join(lines[fn["line"] - 1:fn.get("end") or fn["line"]])
+            if "Protocol" not in body:
+                continue
+            tainted = {v for v, src in (fn.get("varCopies") or {}).items() if re.search(handles, src or "")}
+            tainted |= {m[1] for m in re.finditer(rf"\b([A-Za-z_]\w*)\s*=\s*[^;=]*\b(?:{handles})\b", body)}
+            for m in re.finditer(r"\b(?:HandleProtocol|OpenProtocol)\s*\(", body):
+                close = cscan.match_brace(body, m.end() - 1, "(", ")")
+                args = cscan.split_args(body[m.end():close]) if close > m.end() else []
+                if len(args) < 3:
+                    continue
+                first = args[0].replace(" ", "")
+                if not (re.search(handles, first) or last_ident(first) in tainted or first in tainted):
+                    continue
+                out = re.sub(r"^\(\s*[^()]*\)\s*", "", args[2].strip())
+                name = (IDENT_RE.findall(out) or [""])[-1]
+                if not name or "->" in out or "." in out:
+                    continue
+                params = fn.get("params") or []
+                if not out.startswith("&") and name in params:
+                    outs[fn["name"]].add(params.index(name))
+                elif name not in (fn.get("vars") or {}) and name not in params:
+                    # A global: the tie holds in every function (a local is handled where the rule sees it).
+                    self.console_vars[fn["module"]].add(name)
+                    self.stats["members.console_taint"] += 1
+        if outs:
+            for fid, fn in self.fn_info.items():
+                for call in fn.get("calls") or ():
+                    for index in outs.get(call["name"], ()):
+                        if index < len(call.get("args") or ()):
+                            name = (IDENT_RE.findall(call["args"][index]) or [""])[-1]
+                            if name and name not in (fn.get("vars") or {}) and name not in (fn.get("params") or ()):
+                                self.console_vars[fn["module"]].add(name)
+                                self.stats["members.console_taint_param"] += 1
+
     def stage_members(self):
         self.progress("protocol", "解析 Protocol／PPI 成員呼叫")
         self.build_providers()
+        self.console_taint()
         for guid, insts in self.instances.items():
             for module, var in insts:
                 for p in self.providers_by_name.get((module, var), ()):
@@ -2104,7 +2231,11 @@ class Indexer:
                 recv_type = self.chain_type(self.fn_info[fid], file, receiver)
                 fn = self.fn_info[fid]
                 cpp = fn["file"].lower().endswith(CPP_EXT) or "::" in fn["name"]
-                if recv_type and (recv_type in self.class_bases or (cpp and recv_type not in self.structs
+                shims, sure = self.own_instance_shims(fid, module, file, chain, receiver, member, scope)
+                if shims:
+                    impls, confidence = shims, "rule" if sure else "guess"
+                    self.stats["members.own_instance_shim"] += 1
+                elif recv_type and (recv_type in self.class_bases or (cpp and recv_type not in self.structs
                                                                     and self.struct_key(recv_type) not in self.structs)):
                     # C++ `obj->Method()`: the class's method, or one inherited from a base. Never a free function.
                     impls = self.method_lookup(module, recv_type, member)
@@ -2162,6 +2293,51 @@ class Indexer:
             for impl in impls:
                 self.edge(fid, impl, kind, confidence, file, call["line"], self.snippet(file, call["line"]))
 
+    def own_instance_shims(self, fid, module, file, chain, receiver, member, scope):
+        """-> (functions, sure). The code linked with this caller builds its own instance and fills `member`
+        itself (`Dev->Access.PciIo.GetLocation = LibGetLocation;`): a call through that object
+        type (`Access->PciIo.GetLocation (...)`) goes to that function, not a generic driver's (#77).
+        The receiver must reach the member through a container type (or be that very global): a bare
+        `PciIo->GetLocation` the caller located could be any device's."""
+        if not chain or not chain[0]:
+            return set(), False
+        fn = self.fn_info[fid]
+        linked = self.co_linked(module)
+        if getattr(self, "_all_stubs", None) is None or self._all_stubs[0] is not self.stub_fns:
+            self._all_stubs = (self.stub_fns, set().union(*self.stub_fns.values()) if self.stub_fns else set())
+        stubs = self._all_stubs[1]
+        for k in range(len(chain)):
+            path = tuple(chain[k + 1:]) + (member,)
+            if k == len(chain) - 1:
+                # The receiver itself: only when it is the module's own global instance.
+                if chain[0] in (fn.get("vars") or {}) or not self.find_global(module, chain[0]) or len(chain) > 1:
+                    continue
+            t = self.chain_type(fn, file, "->".join(chain[:k + 1]))
+            if not t:
+                continue
+            found, sure = set(), True
+            for p in self.providers_by_type.get(self.struct_key(t), ()):
+                f = p["paths"].get(path)
+                if f and not p["hook"] and p["module"] in linked and f not in stubs:
+                    found.add(f)
+                    sure = sure and p["module"] in scope
+            if found:
+                return found, sure
+        return set(), False
+
+    def co_linked(self, module):
+        """The module, its libraries, and for a library: every driver linking it and their libraries."""
+        cache = self.__dict__.setdefault("_co_linked", {})
+        if module not in cache:
+            out = {module, *self.modules[module]["libIds"]}
+            rec = self.modules[module]
+            if (rec["info"]["libraryClass"] if "info" in rec else not rec.get("phase")):
+                for m, rec in self.modules.items():
+                    if module in rec["libIds"]:
+                        out |= {m, *rec["libIds"]}
+            cache[module] = out
+        return cache[module]
+
     def static_never_set(self, file, name, module=None):
         """`STATIC PROTO *gp = NULL;` (or `= 0`, or no initialiser) that nothing in the file ever sets. A
         file-level pointer without STATIC counts too when no other file of the module (or anything declaring
@@ -2180,7 +2356,8 @@ class Indexer:
                 cache[key] = False
             else:
                 rest = text[:decl.start()] + text[decl.end():]
-                set_it = re.search(rf"(?<![\w.>]){re.escape(name)}\s*(?:\[[^\]]*\])?\s*=(?!=)|(?<!&)&(?!&)\s*\(?\s*{re.escape(name)}\b"
+                # `&gp` may be handed to something that sets it; `&gp->Member` only reads gp (#74).
+                set_it = re.search(rf"(?<![\w.>]){re.escape(name)}\s*(?:\[[^\]]*\])?\s*=(?!=)|(?<!&)&(?!&)\s*\(?\s*{re.escape(name)}\b(?!\s*(?:->|\.|\[))"
                                    rf"|\(\s*VOID\s*\*\*\s*\)\s*&?\s*{re.escape(name)}\b", rest)
                 cache[key] = not set_it
         return cache[key]
@@ -2318,11 +2495,18 @@ class Indexer:
             return
         refs = getattr(self, "in_refs", {})
         installed = {g for g, insts in self.instances.items() if insts}
+        live = self.live_functions()
+        macro_names = self.macro_idents()
         dead = []
         for fid, file, line in sites:
             info = self.fn_info.get(fid) or {}
             rec = self.modules.get(info.get("module"), {})
             live_refs = {r for r in refs.get(fid, set()) - {fid} if self.live_referrer(r)}
+            if fid not in live and info.get("name") not in macro_names:
+                # Nothing reachable from a module entry (or anything else that runs) calls it or takes its
+                # address: the linker drops it, and its registrations never happen (#72).
+                dead.append((file, line, "host_unreachable"))
+                continue
             if rec.get("isLib") and not live_refs and info.get("name") not in rec["info"]["entry"] \
                     and info.get("name") not in getattr(self, "referenced_names", ()) \
                     and info.get("name") not in getattr(self, "table_index", {}) \
@@ -2336,6 +2520,70 @@ class Indexer:
                               (file, line))
             self.unresolved(file, line, "registration", why)
             self.stats[f"registrations.{why}"] += 1
+
+    def live_functions(self):
+        """Functions that can run: reachable from what the firmware itself starts (module entries, library
+        constructors, protocol / table / notify sources) along every name a compiled body mentions. Only
+        evidence of life counts; when in doubt (assembly, an entry point not found, C++) all of it lives."""
+        if getattr(self, "_live", None) is not None:
+            return self._live
+        fns = self.fn_info
+        by_name = defaultdict(list)
+        for fid, info in fns.items():
+            by_name[info.get("name")].append(fid)
+        linked = {lib for r in self.modules.values() for lib in r.get("libIds", ())}
+        refs = getattr(self, "in_refs", {})
+        out = defaultdict(set)
+        roots = set()
+        for dst, srcs in refs.items():
+            for src in srcs:
+                if src in fns:
+                    out[src].add(dst)
+                else:
+                    roots.add(dst)        # an entry, an installed protocol, a table, a notify source
+        whole = set()                     # modules whose code all counts as live
+        for mid, rec in self.modules.items():
+            info = rec.get("info") or {}
+            sources = info.get("sources") or ()
+            if any(Path(str(src)).suffix.lower() in ASM_EXT for src in sources):
+                whole.add(mid)
+            if rec.get("isLib"):
+                if mid in linked:
+                    roots.update(f for n in info.get("entry", ()) for f in by_name.get(n, ()) if fns[f]["module"] == mid)
+            elif not info.get("entry") or not all(by_name.get(n) for n in info["entry"]):
+                whole |= {mid, *rec.get("libIds", ())}
+        names = set(getattr(self, "_table_idents", [set()])[0])
+        for table in getattr(self, "globals", {}).values():
+            for g in table.values():
+                names.update(IDENT_RE.findall(json.dumps(g.get("init"))) if g.get("init") else ())
+        for fid, info in fns.items():
+            if info.get("module") in whole or "::" in (info.get("name") or "") or info.get("asm") \
+                    or info.get("name") in names:
+                roots.add(fid)
+        live, todo = set(), list(roots)
+        while todo:
+            fid = todo.pop()
+            if fid in live or fid not in fns:
+                continue
+            live.add(fid)
+            todo.extend(out.get(fid, ()))
+            info = fns[fid]
+            for name in info.get("idents") or [c["name"] for c in info.get("calls", ())]:
+                todo.extend(by_name.get(name, ()))
+        self._live = live
+        self.stats["functions.reachable"] = len(live)
+        return live
+
+    def macro_idents(self):
+        """Names used inside `#define` bodies of the scanned files: a function called only through a macro."""
+        out = set()
+        for lines in getattr(self, "raw_lines", {}).values():
+            joined = "\n".join(lines)
+            if "define" not in joined:
+                continue
+            for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+\w+(?:\([^)]*\))?((?:[^\n]*\\\n)*[^\n]*)", joined, re.M):
+                out.update(IDENT_RE.findall(m[1]))
+        return out
 
     def live_referrer(self, src):
         """A function in a library that no module links is not a caller that keeps anything alive."""
@@ -2377,6 +2625,16 @@ class Indexer:
         self.progress("dispatch", "整理開機順序")
         order, used = [], set()
         fdf = self.p.get("fdf")
+        image = getattr(self, "image", None)
+        if image:
+            # The image report: the FV each module really sits in and its place there (#76).
+            for mid, (index, fv) in sorted(image["place"].items(), key=lambda item: item[1][0]):
+                rec = self.modules.get(mid)
+                if rec and not rec["info"]["libraryClass"]:
+                    used.add(mid)
+                    order.append((rec, fv, "image"))
+            self.stats["dispatch.image"] = len(order)
+            fdf = None
         if fdf:
             by_suffix = defaultdict(list)
             for rec in self.modules.values():

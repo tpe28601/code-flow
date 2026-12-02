@@ -11,6 +11,7 @@ argument text, and member assignments (`X->Y = Func;`).
 
 from bisect import bisect_right
 import re
+import sys
 import warnings
 
 KEYWORDS = {
@@ -670,7 +671,9 @@ def param_names(head):
         return []
     out = []
     for part in split_args(m[1]):
-        names = [t for t in re.findall(r"[A-Za-z_]\w*", re.sub(r"\[[^\]]*\]", "", part)) if t not in PARAM_SKIP]
+        # `VOID **Out` is a type and a name too: VOID only stands alone in `(VOID)`.
+        names = [t for t in re.findall(r"[A-Za-z_]\w*", re.sub(r"\[[^\]]*\]", "", part))
+                 if t not in PARAM_SKIP or (t in ("VOID", "void") and "*" in part)]
         out.append(names[-1] if len(names) >= 2 else "")
     return out if any(out) else []
 
@@ -742,6 +745,9 @@ def _function(result, name, cleaned, head_start, body_start, body_end, lines, ra
         "ptrAssigns": ptr_assigns, "callAssigns": call_assigns, "memberCallAssigns": member_call_assigns,
         "varAssigns": var_assigns, "varCopies": var_copies, "varAliases": var_aliases, "returns": returns,
         "vars": declared_types(head + " " + body), "params": param_names(head), "static": static,
+        # Every name the compiled body mentions (a call, `&Fn`, a local initialiser, `return Fn;`): what
+        # keeps another function linked in (#72).
+        "idents": sorted(sys.intern(n) for n in set(re.findall(IDENT, body)) - KEYWORDS if not n.isupper()),
     })
 
 

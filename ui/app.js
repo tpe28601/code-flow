@@ -1360,7 +1360,7 @@
 
   function routeMarkup(route, index, membership) {
     var options = ' data-route="' + index + '" data-membership="' + membership + '"';
-    var dispatchSources = { bootlog: '開機記錄', fdf: 'FDF', name: '依名稱排序' };
+    var dispatchSources = { bootlog: '開機記錄', image: '映像內容報告', fdf: 'FDF', name: '依名稱排序' };
     var html = '<details class="cf-route"' + (index === 0 && !membership ? ' open' : '') + '><summary>' +
       esc(route.phase === 'SMM' ? 'SMM 管理模式' : route.phase) + ' · ' + route.edges.length + ' 段</summary>';
     if (route.source) { html += '<small class="tb-muted">派送來源 ' + esc(dispatchSources[route.source] || route.source) + '</small>'; }
@@ -1778,25 +1778,61 @@
     if (show) { $('log-input').focus(); }
   }
 
+  // The server answers in compact form (ids only, each node once): give each line back its node and site.
+  function expandLogItem(item, nodes) {
+    function site(id, line) {
+      var at = (nodes[id] || {}).at || '';
+      return line && at ? at.replace(/:\d+$/, '') + ':' + line : at;
+    }
+    item.node = nodes[item.id];
+    item.at = site(item.id, item.line);
+    item.id = item.node.id;
+    item.module = item.kind === 'load' ? item.id : item.module === undefined ? '' : nodes[item.module].id;
+    if (item.candidates) {
+      item.candidates = item.candidates.map(function (pair) {
+        var n = nodes[pair[0]];
+        return { id: n.id, line: pair[1], at: site(pair[0], pair[1]), node: n, name: n.name, module: n.module,
+          kind: n.kind, phase: n.phase };
+      });
+    }
+    return item;
+  }
+
   function loadLogText(text) {
     if (!state.platform || !state.indexed) { toast('請先選一個已索引的平台。'); return; }
     if (!text || !text.trim()) { return; }
     // Its own counter: stepping through the old log while this one is mapped must not discard the result.
     var platform = state.platform, token = ++logState.loadToken;
-    $('log-stats').textContent = '比對中…';
-    api('/api/logmap', null, { platform: platform, text: text }).then(function (r) {
-      if (token !== logState.loadToken || platform !== state.platform) { return; }
+    var lines = text.split(/\r?\n/);
+    if (lines.length && lines[lines.length - 1] === '') { lines.pop(); }
+    // A long log goes in pieces: each answer stays small, and the stats line shows how far it got.
+    var CHUNK = 20000, items = [], counts = {}, mapped = 0, truncated = false, carry = null;
+    function piece(from) {
+      if (token !== logState.loadToken || platform !== state.platform) { return Promise.resolve(false); }
+      if (from >= lines.length || truncated) { return Promise.resolve(true); }
+      $('log-stats').textContent = '比對中… ' + Math.floor(from * 100 / lines.length) + '%';
+      return api('/api/logmap', null, { platform: platform, text: lines.slice(from, from + CHUNK).join('\n'),
+        first: from + 1, state: carry }).then(function (r) {
+        r.lines.forEach(function (item) { items.push(expandLogItem(item, r.nodes || [])); });
+        Object.keys(r.counts || {}).forEach(function (k) { counts[k] = (counts[k] || 0) + r.counts[k]; });
+        mapped += r.matched;
+        truncated = !!r.truncated;
+        carry = r.state;
+        return piece(from + CHUNK);
+      });
+    }
+    piece(0).then(function (done) {
+      if (!done || token !== logState.loadToken || platform !== state.platform) { return; }
+      var r = { lines: items, counts: counts, total: lines.length, matched: mapped, truncated: truncated };
       logState.token++;
       clearLogMarks();
-      logState.lines = text.split(/\r?\n/);
-      if (logState.lines.length && logState.lines[logState.lines.length - 1] === '') { logState.lines.pop(); }
+      logState.lines = lines;
       logState.map = {};
       r.lines.forEach(function (item) { logState.map[item.n] = item; });
       logState.order = r.lines.map(function (item) { return item.n; });
       logState.routes = {};
       logState.platform = platform;
       logState.at = -1;
-      var counts = r.counts || {};
       logState.stats = $('log-stats').textContent = '共 ' + r.total + ' 行，對到 ' + r.matched + ' 行（模組載入 ' + (counts.load || 0) +
         '、訊息 ' + (counts.string || 0) + (counts.assert ? '、ASSERT ' + counts.assert : '') + '）' +
         (r.truncated ? '，太長只比對了前段' : '');
@@ -2580,7 +2616,7 @@
       if (ev.submitter && ev.submitter.value !== 'ok') { return; }
       ev.preventDefault();
       var body = { name: $('f-name').value.trim(), repo: $('f-repo').value.trim(), buildDir: $('f-build').value.trim(),
-        fdf: $('f-fdf').value.trim(), infList: $('f-inf').value.trim() };
+        fdf: $('f-fdf').value.trim(), infList: $('f-inf').value.trim(), imageReport: $('f-image').value.trim() };
       api('/api/platforms', null, body).then(function () {
         $('dlg-add').close();
         return loadPlatforms(body.name).then(function () { startIndex(body.name); });

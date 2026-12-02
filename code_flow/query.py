@@ -497,14 +497,22 @@ class Flow:
                 out.append({**self.brief(self.get_row(r["node"])), "string": f"L{r['line']}: {r['text']}"})
         return out
 
-    def map_log(self, text, limit=None):
-        """Which function printed each line of a DEBUG serial log (see logmap.py)."""
+    def map_log(self, text, limit=None, compact=False, first=1, state=None):
+        """Which function printed each line of a DEBUG serial log (see logmap.py).
+
+        compact: the web form. Each node is sent once in `nodes`, lines carry ids only, candidates are
+        [id, line] pairs, so a 10 MB log does not turn into hundreds of MB of JSON. `first` / `state` let
+        a long log be sent in pieces (the returned `state` goes with the next piece)."""
         from code_flow import logmap
         if not isinstance(text, str) or not text.strip():
             raise ToolError("INVALID_ARGUMENTS", "需要 log 內容。")
-        lines = text.splitlines()
+        # Split only on \n (like the page does): splitlines() also breaks on form feeds and other controls
+        # that serial logs carry, which would shift every line number after them.
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
         matcher = logmap.matcher_for(self.conn, self.db_file)
-        mapped = logmap.map_lines(matcher, lines)
+        mapped, state = logmap.map_lines(matcher, lines, first, state if isinstance(state, dict) else None)
         if limit:
             mapped = mapped[:limit]
         ids = {item["id"] for item in mapped}
@@ -515,22 +523,49 @@ class Flow:
             row = self.conn.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
             if row:
                 nodes[nid] = self.brief(row)
+        counts = {}
+        for item in mapped:
+            counts[item["kind"]] = counts.get(item["kind"], 0) + 1
+        last = first + len(lines) - 1
+        result = {"total": len(lines), "matched": len(mapped), "counts": counts,
+                  "truncated": last > logmap.MAX_LINES, "state": state}
+
+        def site(nid, line):
+            at = nodes.get(nid, {}).get("at")
+            return at.rsplit(":", 1)[0] + f":{line}" if line and at else at
+
+        if compact:
+            # Node ids are long paths: lines point into the `nodes` list by number instead.
+            order, index = [], {}
+
+            def ref(nid):
+                if nid not in index:
+                    index[nid] = len(order)
+                    order.append(nodes.get(nid, {"id": nid}))
+                return index[nid]
+            for item in mapped:
+                item["id"] = ref(item["id"])
+                module = item.pop("module", None)
+                if module and item["kind"] != "load":
+                    item["module"] = ref(module)
+                if item.get("candidates"):
+                    item["candidates"] = [[ref(c["id"]), c.get("line")] for c in item["candidates"]]
+            result.update(nodes=order, lines=mapped)
+            return result
         for item in mapped:
             node = nodes.get(item["id"], {"id": item["id"]})
             item["node"] = node
             if item.get("line") and node.get("at"):
-                item["at"] = node["at"].rsplit(":", 1)[0] + f":{item['line']}"
+                item["at"] = site(item["id"], item["line"])
             for cand in item.get("candidates", ()):
                 brief = nodes.get(cand["id"], {"id": cand["id"]})
                 cand.update(brief)
                 cand["node"] = brief
                 if cand.get("line") and brief.get("at"):
-                    cand["at"] = brief["at"].rsplit(":", 1)[0] + f":{cand['line']}"   # where it prints, like item["at"]
-        counts = {}
-        for item in mapped:
-            counts[item["kind"]] = counts.get(item["kind"], 0) + 1
-        return {"total": len(lines), "matched": len(mapped), "counts": counts,
-                "truncated": len(lines) > logmap.MAX_LINES, "lines": mapped}
+                    cand["at"] = site(cand["id"], cand["line"])   # where it prints, like item["at"]
+        result.pop("state")
+        result["lines"] = mapped
+        return result
 
     def stats(self):
         meta = {r["key"]: json.loads(r["value"]) if r["key"] != "fts" else r["value"]

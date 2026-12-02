@@ -58,6 +58,44 @@ class Base(unittest.TestCase):
         cls.tmp.cleanup()
 
 
+class ImageReportTests(unittest.TestCase):
+    """#76: a module that is built but not in the flash image is left out; the image gives FV and order."""
+
+    def index(self, report, name="flash_contents.json"):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, repo = Path(tmp) / "data", make_repo(Path(tmp))
+            build = repo / "_build/PlatformA/DEBUG_SAMPLE"
+            if report is not None:
+                (build / name).write_text(json.dumps(report), encoding="utf-8")
+            (build / "unrelated.json").write_text(json.dumps({"fds": "no"}), encoding="utf-8")
+            platforms.add(data, "PlatformA", repo, "_build/PlatformA/DEBUG_SAMPLE", "PlatformA/PlatformA.fdf",
+                          packages_path="Override")
+            indexer = Indexer(platforms.get(data, "PlatformA"), platforms.db_path(data, "PlatformA"))
+            meta = indexer.run()
+            flow = Flow(data, "PlatformA")
+            try:
+                rows = flow.conn.execute("SELECT d.fv, d.source, n.name FROM dispatch d JOIN nodes n ON n.id = d.module "
+                                         "ORDER BY d.seq").fetchall()
+                return meta, [tuple(r) for r in rows]
+            finally:
+                flow.close()
+
+    def test_modules_outside_the_image_are_dropped(self):
+        def fv(name, parent, *files):
+            return {"name": name, "parent": parent, "files": len(files),
+                    "fileList": [{"guid": g.lower(), "name": n, "size": 1} for g, n in files]}
+        report = {"schema": 1, "fds": [{"name": "PLATFORMA", "fvs": [
+            fv("FVPRE", "", ("9A2E3F10-1111-4B2C-9D51-0123456789AB", "PlatPei")),
+            fv("FVMAIN", "FVOUTER", ("1A1E4886-9517-440e-9FDE-3BE44CEE2136", "CpuDxe"))],
+            "fvsOutside": [fv("FVSPARE", "", ("F2765DEC-6B41-11D5-8E71-00902707B35E", "TimerDxe"))]}]}
+        meta, rows = self.index(report)
+        self.assertEqual(rows, [("FVPRE", "image", "PlatPei"), ("FVMAIN", "image", "CpuDxe")])
+        self.assertTrue(any("TimerDxe" in w and "1 個在映像外" in w for w in meta["warnings"]))
+        # Without a report the FDF still decides, and TimerDxe stays.
+        meta, rows = self.index(None)
+        self.assertIn(("DXEFV", "fdf", "TimerDxe"), rows)
+
+
 class ScannerTests(unittest.TestCase):
     def test_comments_strings_and_if0_are_ignored(self):
         result = cscan.scan('/* A(); */\n#if 0\nVOID Dead (VOID) { Hidden (); }\n#endif\n'
@@ -264,7 +302,8 @@ class ProjectDefineTests(unittest.TestCase):
         self.assertTrue(facts["GUARD_H"]["poison"])
         self.assertTrue(facts["OFF_FEATURE"]["commented"])
         self.assertEqual((facts["ABI"]["values"], facts["ON"]["values"], facts["LEVEL"]["values"]), ({0}, {1}, {2}))
-        self.assertTrue(facts["ONLY_IF_X"]["poison"] and facts["GONE"]["poison"])
+        self.assertTrue(facts["ONLY_IF_X"]["poison"])
+        self.assertEqual(facts["GONE"]["undefs"], [[]])   # decided per lookup, with its conditions (#73)
         self.assertEqual(facts["FN"]["values"], {None})   # function-like: defined, no value
         local = {}
         indexer_mod.scan_defines("#define LOCAL_ONLY 1\n", local, header=False)
@@ -465,6 +504,26 @@ class ProjectDefineTests(unittest.TestCase):
             ix, rec = self.make_tu(root, ["Mod", "Override", "Upstream"])
             self.assertEqual(self.calls_of(ix, rec, src, text), ["Live"])
 
+    def test_undef_in_a_dead_branch_does_not_hide_the_answer(self):
+        # #73: `#if defined(NEON_A) || \` + `defined(NEON_B)` with both only commented out in the config; an
+        # `#undef NEON_A` sits in a branch that is not compiled (and would undo nothing anyway).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Mod").mkdir()
+            (root / "Mod/config.h").write_text("// #define NEON_A\n// #define NEON_B\n#define USE_C 1\n", encoding="utf-8")
+            src = root / "Mod/Hash.c"
+            text = ('#include "config.h"\n#if !USE_C\n#undef NEON_A\n#undef USE_C\n#endif\n'
+                    "VOID F (VOID)\n{\n#if defined(NEON_A) || \\\n    defined(NEON_B)\n  Neon ();\n#endif\n"
+                    "#if USE_C\n  Plain ();\n#endif\n}\n")
+            src.write_text(text, encoding="utf-8")
+            ix, rec = self.make_tu(root, ["Mod"], seen={"NEON_A", "NEON_B"})
+            self.assertEqual(self.calls_of(ix, rec, src, text), ["Plain"])
+            # A live #undef of a defined name still leaves it unknown.
+            live = text.replace("#if !USE_C", "#if USE_C")
+            src.write_text(live, encoding="utf-8")
+            ix, rec = self.make_tu(root, ["Mod"], seen={"NEON_A", "NEON_B"})
+            self.assertEqual(self.calls_of(ix, rec, src, live), ["Plain"])
+
     def test_computed_include_and_names_defined_nowhere(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -546,6 +605,15 @@ class MemberResolutionTests(unittest.TestCase):
         ix.file_vars.update({"boot.c": {"mOriginalConOut": "TEXT_OUT"}, "ui.c": {"mOps": "STYLE_OPS"}})
         ix.build_providers()
         return ix
+
+    def test_all_caps_constant_fields_reach_the_guard(self):
+        # #75: `{ FEATURE_IFACE_SD_GUID, SdInquiry }` keeps the all-caps macro as the Interface constant.
+        ix = self.make()
+        ix.structs["DISK_INFO"] = ["Interface", "Inquiry"]
+        ix.globals["prop"]["mDi"] = {"type": "DISK_INFO", "init": ["FEATURE_IFACE_SD_GUID", "PropSet"],
+                                     "file": "prop.c", "line": 2}
+        ix.build_providers()
+        self.assertEqual(ix.fn_consts["PropSet"], {"Interface": "FEATURE_IFACE_SD_GUID"})
 
     def test_initializer_rows_map_by_name_or_matching_count(self):
         ix = self.make()
@@ -801,6 +869,36 @@ class MemberResolutionTests(unittest.TestCase):
         ix.stage_members()
         self.assertEqual({d for s, d, k in edges if s == "Disable"}, {"WlanControl"})
 
+    def test_own_instance_member_goes_to_its_shim(self):
+        # #77: one library builds its own device object and sets the embedded PciIo.GetLocation to its own
+        # shim; another library linked into the same driver calls `Acc->PciIo.GetLocation (...)` through that
+        # object type: the shim, not the bus driver's GetLocation. A bare located PciIo keeps the bus driver.
+        self.FNS = dict(self.FNS)
+        ix = self.make()
+        ix.structs.update({"ACC_PROTOCOL": ["Revision", "PciIo"], "ACC_DEV": ["Signature", "Acc"]})
+        ix.member_types.update({"ACC_PROTOCOL": {"PciIo": "PCI_IO"}, "ACC_DEV": {"Acc": "ACC_PROTOCOL"}})
+        for n, m, v in (("AccGetLoc", "acclib", {}), ("AccNew", "acclib", {"Dev": "ACC_DEV"}),
+                        ("TrInit", "trlib", {"Acc": "ACC_PROTOCOL"}), ("TrOther", "trlib", {"PciIo": "PCI_IO"})):
+            self.FNS[n] = m
+            ix.fn_info[n] = {"name": n, "module": m, "file": f"{m}.c", "vars": v, "line": 1, "end": 1, "calls": []}
+        ix.modules["acclib"] = {"phase": "", "libIds": []}
+        ix.modules["trlib"] = {"phase": "", "libIds": []}
+        ix.modules["drv"] = {"phase": "DXE", "libIds": ["acclib", "trlib"]}
+        ix.member_assigns.append(("AccNew", "acclib", "acclib.c", "Dev->Acc.PciIo", "GetLocation", "AccGetLoc"))
+        ix.build_providers()
+        ix.pending_members = [(fn, "trlib", "trlib.c", {"member": "GetLocation", "receiver": recv, "line": 3,
+                                                         "args": [], "op": op})
+                              for fn, recv, op in (("TrInit", "Acc->PciIo", "."), ("TrOther", "PciIo", "->"))]
+        edges = []
+        ix.edge = lambda src, dst, kind, conf, *a: edges.append((src, dst, conf))
+        ix.unresolved = lambda *a: None
+        ix.snippet = lambda *a: ""
+        ix.console_setters = {}
+        ix.progress = lambda *a: None
+        ix.stage_members()
+        self.assertEqual({d for s, d, c in edges if s == "TrInit"}, {"AccGetLoc"})
+        self.assertNotIn("AccGetLoc", {d for s, d, c in edges if s == "TrOther"})
+
     def test_conditional_duplicate_and_comment_table_names(self):
         ix = Indexer.__new__(Indexer)
         ix.stats = defaultdict(int)
@@ -848,6 +946,32 @@ class MemberResolutionTests(unittest.TestCase):
         self.assertEqual(deleted, [("lib.c", 3), ("lib.c", 12)])
         self.assertEqual((ix.stats["registrations.host_unreachable"], ix.stats["registrations.guard_protocol_absent"]), (1, 1))
 
+    def test_registration_host_nothing_reaches_is_dropped(self):
+        # #72: hosts are kept only when something reachable from an entry mentions them in compiled code.
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.raw_lines = {"m.c": ["#define START_LATE() LateHost ()"]}
+        fns = {"Entry": ("drv", ["Init", "mDesc"]), "Init": ("drv", ["Cfg"]), "Cfg": ("drv", []),
+               "DeadHost": ("drv", ["Register"]),            # its only caller sat in a dead #else branch
+               "LocalHost": ("drv", ["Register"]),           # named in a local initialiser of Init's callee
+               "LateHost": ("drv", ["Register"]),            # called through a macro
+               "LibHost": ("lib", ["Register"]), "LibUser": ("lib", ["LibHost"]),   # linked, but nobody calls it
+               "Register": ("lib", [])}
+        ix.fn_info = {n: {"name": n, "module": m, "file": f"{m}.c", "idents": i} for n, (m, i) in fns.items()}
+        ix.fn_info["Cfg"]["idents"] = ["LocalHost"]
+        ix.modules = {"drv": {"isLib": False, "libIds": ["lib"], "info": {"entry": ["Entry"], "sources": ["m.c"]}},
+                      "lib": {"isLib": True, "libIds": [], "info": {"entry": [], "sources": ["l.c"]}}}
+        ix.globals = {"drv": {"mDesc": {"init": ["1", "&gGuid"]}}}
+        ix.instances = {}
+        ix.in_refs = {"Entry": {"drv"}}
+        ix.reg_sites = [(n, f"{fns[n][0]}.c", i) for i, n in enumerate(("DeadHost", "LocalHost", "LateHost", "LibHost"))]
+        deleted = []
+        ix.conn = type("C", (), {"execute": lambda self, sql, args: deleted.append(args)})()
+        ix.unresolved = lambda *a: None
+        ix.prune_dead_registrations()
+        self.assertEqual(deleted, [("drv.c", 0), ("lib.c", 3)])
+        self.assertEqual(ix.stats["registrations.host_unreachable"], 2)
+
     def test_pei_code_never_reaches_a_dxe_implementation(self):
         ix = self.make()
         ix.modules["peim2"] = {"phase": "PEI", "libIds": []}
@@ -880,6 +1004,10 @@ class MemberResolutionTests(unittest.TestCase):
         self.assertTrue(ix.static_never_set("k.c", "gpKeyEx"))
         self.assertTrue(ix.static_never_set("g.c", "mKey", "m"))
         self.assertFalse(ix.static_never_set("h.c", "mShared", "m"))   # another file of the module sets it
+        # #74: `&gp->WaitForKey` takes the address of a member: a read of gp, not a write.
+        ix.raw_lines["w.c"] = ["STATIC KEY_EX *gKbdExPtr = 0;",
+                               "VOID W (VOID) { Wait (1, &gKbdExPtr->WaitForKey, &I); gKbdExPtr->ReadKey (gKbdExPtr); }"]
+        self.assertTrue(ix.static_never_set("w.c", "gKbdExPtr"))
 
     def test_extern_in_a_c_file_still_reaches_the_table(self):
         # #64: `extern T mBoardData;` in one .c, the table defined in another .c of the same module.
@@ -933,6 +1061,24 @@ class MemberResolutionTests(unittest.TestCase):
                        "  gBS->HandleProtocol (Handle, &gEfiSimpleTextInputExProtocolGuid, (VOID **) &If);\n"
                        "  If->ReadKeyStrokeEx (If, &K);\n}\n", None)
         self.assertEqual(r["functions"][0]["varCopies"].get("Handle", "").replace(" ", ""), "gST->ConsoleInHandle")
+
+    def test_console_interface_kept_in_a_global_across_functions(self):
+        # #65: A() opens TextInEx on gST->ConsoleInHandle into a global (directly, or through B's OUT
+        # parameter); C() calls through that global: it is the console splitter's aggregate.
+        text = ("EFI_KEY_EX *gKeyEx;\nEFI_KEY_EX *gKeyEx2;\n"
+                "VOID A (VOID)\n{\n  EFI_HANDLE Handle;\n  Handle = gST->ConsoleInHandle;\n"
+                "  gBS->HandleProtocol (Handle, &gEfiSimpleTextInputExProtocolGuid, (VOID **) &gKeyEx);\n}\n"
+                "EFI_STATUS B (OUT VOID **Out)\n{\n"
+                "  return gBS->HandleProtocol (gST->ConsoleInHandle, &gEfiSimpleTextInputExProtocolGuid, Out);\n}\n"
+                "VOID D (VOID)\n{\n  B ((VOID **) &gKeyEx2);\n}\n"
+                "VOID E (VOID)\n{\n  EFI_KEY_EX *Local;\n"
+                "  gBS->HandleProtocol (gST->ConsoleInHandle, &gEfiSimpleTextInputExProtocolGuid, (VOID **) &Local);\n}\n")
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.raw_lines = {"k.c": text.splitlines()}
+        ix.fn_info = {f["name"]: {**f, "module": "m", "file": "k.c"} for f in cscan.scan(text)["functions"]}
+        ix.console_taint()
+        self.assertEqual(ix.console_vars["m"], {"gKeyEx", "gKeyEx2"})
 
     def test_cpp_member_call_never_reaches_a_free_function(self):
         ix = self.make()
@@ -1298,9 +1444,9 @@ class WebTests(Base):
                "unrelated noise line\n"
                "[12.5] CPU arch InitializeCpu type 3\n"
                "ASSERT [CpuDxe] d:\\work\\PlatformA\\CpuDxe\\CpuMemory.c(37): Manager != NULL\n")
-        body = json.dumps({"platform": "PlatformA", "text": log}).encode()
-        status, data = self.request("POST", "/api/logmap", body=body,
-                                    headers={"Content-Type": "application/json", "X-Toolbox-Request": "1"})
+        headers = {"Content-Type": "application/json", "X-Toolbox-Request": "1"}
+        body = json.dumps({"platform": "PlatformA", "text": log, "compact": False}).encode()
+        status, data = self.request("POST", "/api/logmap", body=body, headers=headers)
         self.assertEqual(status, 200)
         got = {item["n"]: (item["kind"], item["node"]["name"]) for item in data["lines"]}
         self.assertEqual(got, {1: ("load", "PlatPei"), 2: ("string", "PlatEndOfPeiCallback"),
@@ -1309,6 +1455,25 @@ class WebTests(Base):
         cpu = next(item for item in data["lines"] if item["n"] == 5)
         self.assertEqual((cpu["at"], cpu["sure"], cpu["phase"]), ("PlatformA/CpuDxe/CpuDxe.c:23", True, "DXE"))
         self.assertEqual((data["total"], data["matched"]), (6, 5))
+        # The page sends a long log in pieces, compact: ids only, each node once, the running module carried on.
+        rows, nodes, state, first = [], {}, None, 1
+        for piece in (log.splitlines()[:3], log.splitlines()[3:]):
+            body = json.dumps({"platform": "PlatformA", "text": "\n".join(piece), "first": first,
+                               "state": state}).encode()
+            status, part = self.request("POST", "/api/logmap", body=body, headers=headers)
+            self.assertEqual(status, 200)
+            self.assertNotIn("node", part["lines"][0])
+            for item in part["lines"]:
+                item["id"] = part["nodes"][item["id"]]["id"]
+                if "module" in item:
+                    item["module"] = part["nodes"][item["module"]]["id"]
+                rows.append(item)
+                nodes[item["id"]] = part["nodes"][[n["id"] for n in part["nodes"]].index(item["id"])]
+            state, first = part["state"], first + part["total"]
+        self.assertEqual({item["n"]: (item["kind"], nodes[item["id"]]["name"]) for item in rows}, got)
+        self.assertEqual(next(item for item in rows if item["n"] == 5)["module"], cpu["module"])
+        body = json.dumps({"platform": "PlatformA", "text": log, "first": 0}).encode()
+        self.assertEqual(self.request("POST", "/api/logmap", body=body, headers=headers)[0], 400)
 
     def test_children_pages_cross_relationship_groups_without_skipping(self):
         node = self.flow.lookup("gEfiCpuArchProtocolGuid")["id"]
