@@ -1789,13 +1789,13 @@
   }
 
   // ---- 開機 log 對照：一行一行看 log，畫布標出那一行是哪裡印的 ----
-  var LOG_ROW = 20, LOG_MAX_BYTES = 256 * 1024 * 1024;
+  var LOG_ROW = 20, LOG_MAX_BYTES = 256 * 1024 * 1024, LOG_CHUNK_CHARS = 4000000, LOG_LINE_CAP = 8000;
   function emptyLogState() {
     return { play: null, ticking: false, lines: [], map: {}, order: [], visible: [], asserts: new Set(),
       at: -1, routes: {}, added: new Set(), stats: '', boots: [], query: '', hits: [], hitSet: new Set() };
   }
   var logState = emptyLogState();
-  var logToken = 0, loadToken = 0;
+  var logToken = 0, loadToken = 0, loadingLog = null;
 
   function logOpen() { return !$('log-panel').hidden; }
 
@@ -1850,6 +1850,7 @@
     var request = { platform: state.platform, token: ++loadToken, name: name };
     setLogPlay(false);
     if (!state.platform || !state.indexed) { toast('請先選一個已索引的平台。'); return null; }
+    loadingLog = request;
     return request;
   }
 
@@ -1869,7 +1870,14 @@
       if (!currentLoad(request)) { return Promise.resolve(false); }
       if (from >= lines.length || truncated) { return Promise.resolve(true); }
       $('log-stats').textContent = prefix + '比對中… ' + Math.floor(from * 100 / lines.length) + '%';
-      return api('/api/logmap', null, { platform: platform, text: lines.slice(from, from + CHUNK).join('\n'),
+      // The server takes at most 24 MB a request: cut by size as well as by lines, and send at most
+      // LOG_LINE_CAP characters of one line (a long hex dump still maps by its start).
+      var end = from, size = 0, part = [];
+      while (end < lines.length && end - from < CHUNK && (size < LOG_CHUNK_CHARS || end === from)) {
+        var one = lines[end].length > LOG_LINE_CAP ? lines[end].slice(0, LOG_LINE_CAP) : lines[end];
+        part.push(one); size += one.length + 1; end++;
+      }
+      return api('/api/logmap', null, { platform: platform, text: part.join('\n'),
         first: from + 1, state: carry }).then(function (r) {
         if (!currentLoad(request)) { return false; }
         r.lines.forEach(function (item) { items.push(expandLogItem(item, r.nodes || [])); });
@@ -1877,14 +1885,18 @@
         mapped += r.matched;
         truncated = !!r.truncated;
         carry = r.state;
-        return piece(from + CHUNK);
+        return piece(end);
       });
     }
     piece(0).then(function (done) {
       if (!done || !currentLoad(request)) { return; }
       var r = { lines: items, counts: counts, total: lines.length, matched: mapped, truncated: truncated };
       logToken++;
+      loadingLog = null;
       clearLogMarks();
+      clearInspector();     // a new log (even one that maps nothing) must not keep the old log's function
+      state.path = [];
+      renderCrumbs();
       logState.lines = lines;
       logState.map = {};
       r.lines.forEach(function (item) { logState.map[item.n] = item; });
@@ -1914,6 +1926,7 @@
     }).catch(function (err) {
       // Only the newest request of this platform reports: keep the last good result and say this one failed.
       if (!currentLoad(request)) { return; }
+      loadingLog = null;
       $('log-stats').textContent = (logState.stats ? logState.stats + '。' : '') + prefix + '比對失敗';
       showError(err);
     });
@@ -2086,9 +2099,10 @@
 
   function updateLogButtons() {
     $('log-assert-prev').disabled = $('log-assert-next').disabled = !logState.asserts.size;
-    var index = visibleIndex(logState.at);
-    $('log-prev').disabled = index <= 0;
-    $('log-next').disabled = index < 0 ? !logState.visible.length : index >= logState.visible.length - 1;
+    // A hidden current line (filter, empty boot) sits between two visible ones: ↑／↓ and 自動 go from there.
+    var index = visibleIndex(logState.at), at = visibleInsertionIndex(logState.at);
+    $('log-prev').disabled = index < 0 ? at <= 0 : index <= 0;
+    $('log-next').disabled = index < 0 ? at >= logState.visible.length : index >= logState.visible.length - 1;
     $('log-play').disabled = !logState.visible.length;
   }
 
@@ -2110,9 +2124,8 @@
     if (!logState.visible.length) { return; }
     var index = visibleIndex(logState.at);
     if (index < 0) {
-      // The current line is hidden by the filter: continue from the nearest visible line.
-      index = logState.visible.findIndex(function (n) { return n > logState.at; });
-      if (index < 0) { index = logState.visible.length; }
+      // The current line is hidden (filter, empty boot): continue from the nearest visible line.
+      index = visibleInsertionIndex(logState.at);
       if (delta > 0) { index -= 1; }
     }
     var next = Math.max(0, Math.min(logState.visible.length - 1, index + delta));
@@ -2154,10 +2167,11 @@
     clearTimeout(logState.play);
     logState.play = null;
     if (on && logState.visible.length) {
-      var index = visibleIndex(logState.at);
+      var index = visibleIndex(logState.at), after = visibleInsertionIndex(logState.at);
       if (index < 0 || index >= logState.visible.length - 1) {
         logState.ticking = true;
-        gotoLogLine(logState.visible[0]);    // at the last line (or nowhere): start again from the top
+        // Hidden current line: start at the next visible one, as ↓ would; at the last line: from the top.
+        gotoLogLine(logState.visible[index < 0 && after < logState.visible.length ? after : 0]);
         logState.ticking = false;
         if (logState.asserts.has(logState.at)) { setLogPlay(false); return; }
       }
@@ -2242,7 +2256,8 @@
     if (!logOpen()) { return; }
     var phase = (item.module && cy.getElementById(item.module).data('phase')) || node.phase || item.phase || '';
     phase = phase === 'SMM' || BOOT_PHASES.indexOf(phase) >= 0 ? phase : '';
-    function current() { return token === logToken && platform === state.platform && logOpen(); }
+    var epoch = graphEpoch;   // 清空畫布／復原 after the request: its answer must not draw on the new canvas
+    function current() { return token === logToken && epoch === graphEpoch && platform === state.platform && logOpen(); }
     var status = '查無階段路徑';
     bootRoute(node, phase).then(function (route) {
       // No call path reaches the function (callbacks, function pointers): show it next to the module that
@@ -2325,7 +2340,16 @@
     $('btn-log').addEventListener('click', function () { setLogOpen($('log-panel').hidden); });
     $('log-close').addEventListener('click', function () { setLogOpen(false); $('btn-log').focus(); });
     $('log-paste').addEventListener('click', function () { showLogInput($('log-input-box').hidden); });
-    $('log-cancel').addEventListener('click', function () { showLogInput(false); });
+    $('log-cancel').addEventListener('click', function () {
+      // 取消 also stops a comparison still running: its result must not replace the log on screen later.
+      if (loadingLog && currentLoad(loadingLog)) {
+        loadToken++;
+        loadingLog = null;
+        $('log-stats').textContent = logState.stats || '';
+        toast('已取消比對。');
+      }
+      showLogInput(false);
+    });
     $('log-apply').addEventListener('click', function () {
       var request = beginLogLoad('');
       if (request) { loadLogText($('log-input').value, request); }
@@ -2641,12 +2665,46 @@
     if (job.state === 'running') {
       el.textContent = '索引中（' + job.platform + '）：' + (job.message || job.stage || '');
       clearTimeout(jobTimer);
-      jobTimer = setTimeout(function () { api('/api/job').then(function (r) { showJob(r.job); if (r.job.state === 'done') { loadPlatforms(state.platform); } }); }, 1500);
+      jobTimer = setTimeout(function () {
+        api('/api/job').then(function (r) {
+          showJob(r.job);
+          if (r.job.state === 'done') { indexDone(r.job); }
+        }).catch(function () {
+          // One failed poll must not freeze the status at 索引中: say so and keep asking, a little slower.
+          el.textContent = '索引中（' + job.platform + '）：暫時取不到進度，稍後重試…';
+          clearTimeout(jobTimer);
+          jobTimer = setTimeout(function () { showJob(job); }, 5000);
+        });
+      }, 1500);
     } else if (job.state === 'done') {
       el.textContent = '索引完成（' + job.platform + '，' + job.seconds + ' 秒）';
     } else if (job.state === 'failed') {
       el.textContent = '索引失敗：' + (job.error && job.error.message);
     }
+  }
+
+  // A finished index refreshes the platform list only. The canvas being looked at stays: a platform that had
+  // no index yet loads at once, the one on screen offers 套用新索引, another platform changes nothing here.
+  function indexDone(job) {
+    var mine = job.platform === state.platform;
+    if (mine && !state.indexed) { loadPlatforms(state.platform).catch(showError); return; }
+    refreshPlatformList().then(function () {
+      if (!mine) { return; }
+      $('job').innerHTML = esc('索引完成（' + job.platform + '，' + job.seconds + ' 秒），畫布仍是舊索引。') +
+        ' <button class="tb-btn tb-btn--sm" type="button" data-apply-index>套用新索引</button>';
+    }).catch(showError);
+  }
+
+  function refreshPlatformList() {
+    var revision = platformLoad;
+    return api('/api/platforms').then(function (r) {
+      if (revision !== platformLoad) { return; }
+      var sel = $('platform');
+      sel.innerHTML = r.platforms.map(function (p) {
+        return '<option value="' + esc(p.name) + '">' + esc(p.name) + (p.indexed ? '' : '（未索引）') + '</option>';
+      }).join('');
+      sel.value = state.platform;
+    });
   }
 
   function startIndex(name) {
@@ -2811,6 +2869,12 @@
     initLogPanel();
     document.addEventListener('tb-theme-change', function () { cy.style(graphStyle()); buildLegend(); });
 
+    $('job').addEventListener('click', function (ev) {
+      if (!ev.target.closest('[data-apply-index]')) { return; }
+      $('job').textContent = '';
+      logState.routes = {};
+      loadPlatforms(state.platform).catch(showError);
+    });
     $('platform').addEventListener('change', function () {
       switchPlatform(this.value);
       loadPlatforms(state.platform).catch(showError);
