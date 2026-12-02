@@ -1729,10 +1729,11 @@ class WebTests(Base):
         self.assertTrue(str(path).replace("\\", "/").endswith("PlatformA/CpuDxe/CpuDxe.c"))
         with self.assertRaises(ToolError):
             self.flow.source_path(file="../outside.c")
-        with mock.patch.object(web.subprocess, "Popen") as popen, mock.patch.object(web.shutil, "which", return_value="code"), \
+        exe = "code.cmd" if web.os.name == "nt" else "code"   # on Windows only .cmd/.exe are accepted
+        with mock.patch.object(web.subprocess, "Popen") as popen, mock.patch.object(web.shutil, "which", return_value=exe), \
                 mock.patch.dict(web.os.environ, {"CODE_FLOW_EDITOR": ""}):
             self.assertEqual(web.open_local(path, line, "code")["line"], line)
-            self.assertEqual(popen.call_args[0][0], ["code", "-g", f"{path}:{line}"])
+            self.assertEqual(popen.call_args[0][0], [exe, "-g", f"{path}:{line}"])
             web.open_local(path, line, "explorer")
             self.assertEqual(popen.call_count, 2)
             with self.assertRaises(ToolError):
@@ -1747,7 +1748,7 @@ class WebTests(Base):
             self.assertIsNone(web.find_editor())
         # A launch that fails says so instead of an unexplained server error.
         with mock.patch.object(web.subprocess, "Popen", side_effect=OSError("bad exe")), \
-                mock.patch.object(web.shutil, "which", return_value="code"), mock.patch.dict(web.os.environ, {"CODE_FLOW_EDITOR": ""}):
+                mock.patch.object(web.shutil, "which", return_value=exe), mock.patch.dict(web.os.environ, {"CODE_FLOW_EDITOR": ""}):
             with self.assertRaises(ToolError) as err:
                 web.open_local(path, line, "code")
             self.assertEqual(err.exception.code, "EDITOR_FAILED")

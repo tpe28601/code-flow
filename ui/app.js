@@ -484,22 +484,23 @@
   function updateButtons() {
     updateGraphLabel();
     writeHash();
-    $('btn-back').disabled = !history.length;
-    $('btn-forward').disabled = !redoHistory.length;
-    $('btn-unhide').disabled = !cy.nodes('.cf-hidden-node').length;
+    var ready = platformStatus === 'ready' && state.indexed;
+    $('btn-back').disabled = !ready || !history.length;
+    $('btn-forward').disabled = !ready || !redoHistory.length;
+    $('btn-unhide').disabled = !ready || !cy.nodes('.cf-hidden-node').length;
     var empty = !cy.nodes().length;
-    $('btn-clear').disabled = empty;
-    $('clear-hint').hidden = !empty || !state.indexed;
+    $('btn-clear').disabled = !ready || empty;
+    $('clear-hint').hidden = !empty || !ready;
     updateSelectionBar();
     Array.prototype.forEach.call(document.querySelectorAll('#phase-pick [data-phase]'), function (b) {
       var at = state.jumpPhase != null ? state.jumpPhase : state.phase;
       b.setAttribute('aria-pressed', b.dataset.phase === at ? 'true' : 'false');
-      b.disabled = !state.indexed;
+      b.disabled = !ready;
     });
     refreshHitLabels();
     // 只看 <phase>: offered once a phase button jumped somewhere on a canvas that holds more than that phase.
     var only = $('btn-only-phase'), target = state.jumpPhase;
-    only.hidden = !state.indexed || !target || state.phase === target;
+    only.hidden = !ready || !target || state.phase === target;
     only.textContent = '只看 ' + (target || '');
   }
 
@@ -1814,7 +1815,7 @@
   // ---- 開機 log 對照：一行一行看 log，畫布標出那一行是哪裡印的 ----
   var LOG_ROW = 20, LOG_MAX_BYTES = 256 * 1024 * 1024, LOG_CHUNK_CHARS = 4000000, LOG_LINE_CAP = 8000;
   function emptyLogState() {
-    return { play: null, ticking: false, lines: [], map: {}, order: [], visible: [], asserts: new Set(),
+    return { play: null, lines: [], map: {}, order: [], visible: [], asserts: new Set(),
       at: -1, routes: {}, added: new Set(), stats: '', boots: [], query: '', hits: [], hitSet: new Set() };
   }
   var logState = emptyLogState();
@@ -1828,7 +1829,13 @@
     $('btn-log').setAttribute('aria-pressed', String(open));
     if (was && open) { peekDock('bottom', 2500); }
     if (open && !logState.lines.length) { showLogInput(true); }
+    if (was && open && !$('log-boot-empty').hidden) { clearLogTarget(); }
+    if (was && open && !$('log-view').hidden && logState.at > 0) { gotoLogLine(logState.at, 'restore'); }
     if (!open) { logToken++; clearLogMarks(); setLogPlay(false); }   // a route still on its way must not move the canvas
+  }
+
+  function announceLog(message) {
+    $('log-announcement').textContent = message;
   }
 
   function showLogInput(show) {
@@ -1874,7 +1881,7 @@
   function beginLogLoad(name) {
     var request = { platform: state.platform, token: ++loadToken, name: name };
     setLogPlay(false);
-    if (!state.platform || !state.indexed) { toast('請先選一個已索引的平台。'); return null; }
+    if (platformStatus !== 'ready' || !state.indexed) { return null; }
     loadingLog = request;
     return request;
   }
@@ -1886,7 +1893,13 @@
   function loadLogText(text, request) {
     if (!currentLoad(request)) { return; }
     var platform = request.platform, prefix = request.name ? request.name + '｜' : '';
-    if (!text.trim()) { $('log-stats').textContent = prefix + '這份 log 沒有內容。'; return; }
+    if (!text.trim()) {
+      loadingLog = null;
+      $('log-stats').textContent = prefix + '這份 log 沒有內容。';
+      announceLog($('log-stats').textContent);
+      return;
+    }
+    announceLog(prefix + '開始比對開機 log。');
     var lines = text.split(/\r\n|\r|\n/);   // like an editor: a lone CR ends a line too
     if (lines.length && lines[lines.length - 1] === '') { lines.pop(); }
     // A long log goes in pieces: each answer stays small, and the stats line shows how far it got.
@@ -1916,6 +1929,7 @@
     piece(0).then(function (done) {
       if (!done || !currentLoad(request)) { return; }
       var r = { lines: items, counts: counts, total: lines.length, matched: mapped, truncated: truncated };
+      setLogPlay(false);
       logToken++;
       loadingLog = null;
       clearLogMarks();
@@ -1934,7 +1948,7 @@
       });
       logState.routes = {};
       logState.at = -1;
-      logState.stats = $('log-stats').textContent = prefix + '共 ' + r.total + ' 行，對到 ' + r.matched + ' 行（模組載入 ' + (counts.load || 0) +
+      logState.stats = $('log-stats').textContent = prefix + '共 ' + r.total + ' 行，已對應原始碼 ' + r.matched + ' 行（模組載入 ' + (counts.load || 0) +
         '、訊息 ' + (counts.string || 0) + '）' + (logState.asserts.size ? '，ASSERT ' + logState.asserts.size + ' 行' : '') +
         (r.truncated ? '，太長只比對了前段' : '') + showBoots(splitBoots(lines));
       showLogInput(false);
@@ -1942,10 +1956,11 @@
       $('log-view').hidden = false;
       $('log-find').hidden = false;
       refreshLogRows();
-      runLogSearch();
+      runLogSearch(false);
       $('log-route').textContent = '';
       $('log-alt').hidden = true;
-      if (logState.order.length) { gotoLogLine(logState.order[0]); }
+      if (logState.order.length) { gotoLogLine(logState.order[0], 'restore'); }
+      announceLog('比對完成。' + logState.stats);
       if (logState.asserts.size) { toast('這份 log 有 ' + logState.asserts.size + ' 個 ASSERT（第一個在第 ' + logState.asserts.values().next().value + ' 行）。'); }
       $('log-view').focus();
     }).catch(function (err) {
@@ -1953,6 +1968,7 @@
       if (!currentLoad(request)) { return; }
       loadingLog = null;
       $('log-stats').textContent = (logState.stats ? logState.stats + '。' : '') + prefix + '比對失敗';
+      announceLog(prefix + '比對失敗。');
       showError(err);
     });
   }
@@ -2024,7 +2040,7 @@
     logState.visible = only ? logState.order.slice() : logState.lines.map(function (_, i) { return i + 1; });
     $('log-detail').hidden = visibleIndex(logState.at) < 0;
     $('log-rows').style.height = (logState.visible.length * LOG_ROW) + 'px';
-    // 只看對到的行 with nothing matched would leave a blank list: say so and offer the way back here.
+    // The filter can leave a blank list: explain why and offer a way back to the raw log.
     var none = only && logState.lines.length > 0 && !logState.visible.length;
     $('log-nomatch').hidden = !none;
     if (none) { $('log-show-all').textContent = '顯示全部 ' + logState.lines.length + ' 行'; }
@@ -2042,24 +2058,35 @@
 
   function renderLogRows() {
     var view = $('log-view'), rows = $('log-rows');
-    if (view.hidden) { return; }
+    if (view.hidden) { view.removeAttribute('aria-activedescendant'); return; }
     var first = Math.max(0, Math.floor(view.scrollTop / LOG_ROW) - 10);
     var last = Math.min(logState.visible.length, first + Math.ceil(view.clientHeight / LOG_ROW) + 20);
-    var html = '';
-    for (var i = first; i < last; i++) {
+    var active = visibleIndex(logState.at), html = '';
+    function row(i, offscreen) {
       var n = logState.visible[i], item = logState.map[n];
       var kind = logState.asserts.has(n) ? 'assert' : item ? item.kind : 'none';
       var mark = { load: '▶', string: '●', assert: '⚠', none: '·' }[kind];
       var hit = logState.query && logState.hitSet.has(n);
-      html += '<div class="cf-log-row cf-log-' + kind + (item && item.sure === false ? ' cf-log-guess' : '') +
-        (hit ? ' cf-log-hit' : '') + (n === logState.at ? ' cf-on' : '') + '" data-n="' + n + '" role="option"' +
-        ' aria-selected="' + (n === logState.at) + '"><span class="cf-log-num">' + n + '</span><span class="cf-log-mark">' + mark +
+      return '<div class="cf-log-row cf-log-' + kind + (item && item.sure === false ? ' cf-log-guess' : '') +
+        (hit ? ' cf-log-hit' : '') + (n === logState.at ? ' cf-on' : '') + (offscreen ? ' tb-sr-only' : '') +
+        '" id="log-row-' + n + '" data-n="' + n + '" role="option" aria-posinset="' + (i + 1) +
+        '" aria-setsize="' + logState.visible.length + '" aria-selected="' + (n === logState.at) +
+        '"><span class="cf-log-num">' + n + '</span><span class="cf-log-mark" aria-hidden="true">' + mark +
         '</span><span class="cf-log-text">' + markText(logState.lines[n - 1], hit) + '</span><span class="cf-log-to">' +
         markText(!item && kind === 'assert' ? '尚未對到原始碼' : logTargetText(item), hit) + '</span></div>';
     }
+    // Keep the current option in the accessibility tree even if the user scrolls away from it.
+    if (active >= 0 && active < first) { html += row(active, true); }
+    for (var i = first; i < last; i++) { html += row(i, false); }
+    if (active >= last) { html += row(active, true); }
     // Rows flow normally below a top padding (the page's CSP forbids inline style attributes).
     rows.style.paddingTop = (first * LOG_ROW) + 'px';
     rows.innerHTML = html;
+    if (active < 0) { view.removeAttribute('aria-activedescendant'); }
+    else {
+      var id = 'log-row-' + logState.at;
+      if (view.getAttribute('aria-activedescendant') !== id) { view.setAttribute('aria-activedescendant', id); }
+    }
   }
 
   // ---- log 搜尋 ----
@@ -2075,8 +2102,9 @@
     return out + esc(text.slice(from));
   }
 
-  function runLogSearch() {
+  function runLogSearch(announce) {
     var q = $('log-q').value.trim().toLowerCase();
+    var hadQuery = !!logState.query;
     logState.query = q;
     logState.hits = [];
     logState.hitSet = new Set();
@@ -2090,6 +2118,8 @@
       logState.hitSet = new Set(logState.hits);
     }
     updateLogSearchCount();
+    $('log-search-announcement').textContent = announce === false ? '' : q ?
+      '搜尋「' + $('log-q').value.trim() + '」，共 ' + logState.hits.length + ' 筆。' : hadQuery ? '已清除 log 搜尋。' : '';
     renderLogRows();
   }
 
@@ -2113,17 +2143,21 @@
     var k = dir > 0 ? lo : lo - 1 - (hits[lo - 1] === logState.at ? 1 : 0);
     var n = hits[(k + hits.length) % hits.length];
     if (visibleIndex(n) < 0) {
-      // 只看對到的行 hides this hit: show every line so the jump lands on it.
+      // The filter hides this hit: show every line so the jump lands on it.
       $('log-only').checked = false;
       refreshLogRows();
       toast('這一筆沒有對到程式碼，已改成顯示全部的行。');
     }
     gotoLogLine(n);
-    updateLogSearchCount();
   }
 
   function updateLogButtons() {
-    $('log-assert-prev').disabled = $('log-assert-next').disabled = !logState.asserts.size;
+    var asserts = logState.asserts, count = asserts.size, position = 0;
+    if (asserts.has(logState.at)) {
+      for (var n of asserts) { position++; if (n === logState.at) { break; } }
+    }
+    $('log-assert-count').textContent = count ? (position ? 'ASSERT ' + position + '／' + count : 'ASSERT ' + count + ' 行') : '';
+    $('log-assert-prev').disabled = $('log-assert-next').disabled = !count || (count === 1 && position === 1);
     // A hidden current line (filter, empty boot) sits between two visible ones: ↑／↓ and 自動 go from there.
     var index = visibleIndex(logState.at), at = visibleInsertionIndex(logState.at);
     $('log-prev').disabled = index < 0 ? at <= 0 : index <= 0;
@@ -2158,7 +2192,7 @@
   }
 
   function scrollLogTo(n) {
-    var view = $('log-view'), index = logState.visible.indexOf(n);
+    var view = $('log-view'), index = visibleIndex(n);
     if (index < 0) { return; }
     var top = index * LOG_ROW;
     if (top < view.scrollTop + LOG_ROW) { view.scrollTop = Math.max(0, top - LOG_ROW * 2); }
@@ -2183,52 +2217,67 @@
     item.at = c.at;
     item.node = c.node || { id: c.id, kind: c.kind, name: c.name, module: c.module, phase: c.phase };
     item.picked = true;
+    if ($('log-q').value.trim()) { runLogSearch(); }
     gotoLogLine(item.n);
     $('log-view').focus();   // the clicked button is gone after the redraw: keep ↑／↓ working
   }
 
   // 自動：step down one visible line at the chosen pace; any other move (keys, clicks, a new log) stops it.
-  function setLogPlay(on) {
+  function setLogPlay(on, message) {
+    var wasPlaying = !!logState.play;
     clearTimeout(logState.play);
     logState.play = null;
     if (on && logState.visible.length) {
       var index = visibleIndex(logState.at), after = visibleInsertionIndex(logState.at);
-      if (index < 0 || index >= logState.visible.length - 1) {
-        logState.ticking = true;
-        // Hidden current line: start at the next visible one, as ↓ would; at the last line: from the top.
-        gotoLogLine(logState.visible[index < 0 && after < logState.visible.length ? after : 0]);
-        logState.ticking = false;
-        if (logState.asserts.has(logState.at)) { setLogPlay(false); return; }
+      var first = null;
+      // A hidden row starts at the next visible option. When none follow, replay from the top.
+      if (index < 0 || index === logState.visible.length - 1) {
+        first = index < 0 && after < logState.visible.length ? after : 0;
       }
-      var pos = -1;
-      var tick = function () {
-        // Remember where we were: indexOf over a million-line log on every tick is what slows playing down.
-        var i = logState.visible[pos] === logState.at ? pos : visibleIndex(logState.at);
-        if (!logOpen() || i < 0 || i >= logState.visible.length - 1) { setLogPlay(false); return; }
-        // "ms:lines": the faster settings move several lines per tick (only the last one redraws the canvas),
-        // but never past an ASSERT.
-        var speed = ($('log-speed').value || '100').split(':'), lines = Math.max(1, +speed[1] || 1);
-        var target = Math.min(logState.visible.length - 1, i + lines);
-        for (var k = i + 1; k < target; k++) {
+      schedule(first);
+      if (!wasPlaying) { announceLog('開始自動播放。'); }
+      if (document.activeElement === $('log-view')) { $('log-play').focus(); }
+
+      function schedule(first) {
+        var speed = ($('log-speed').value || '100').split(':');
+        logState.play = setTimeout(function () { tick(first, Math.max(1, +speed[1] || 1)); }, +speed[0] || 100);
+      }
+      function tick(first, steps) {
+        if (!logOpen() || !logState.visible.length) { setLogPlay(false); return; }
+        var i = visibleIndex(logState.at), last = logState.visible.length - 1;
+        if (first == null && i >= last) { setLogPlay(false, '自動播放結束。'); return; }
+        var target = Math.min(last, first == null ? i + steps : first);
+        // Fast playback can skip redraws, but every ASSERT still stops the player.
+        for (var k = first == null ? i + 1 : first; k < target; k++) {
           if (logState.asserts.has(logState.visible[k])) { target = k; break; }
         }
-        logState.ticking = true;
-        gotoLogLine(logState.visible[target]);
-        logState.ticking = false;
-        pos = target;
-        if (logState.asserts.has(logState.at)) { setLogPlay(false); toast('停在 ASSERT（第 ' + logState.at + ' 行）。'); return; }
-        logState.play = setTimeout(tick, +speed[0] || 100);
-      };
-      logState.play = setTimeout(tick, +($('log-speed').value || '100').split(':')[0] || 100);
+        var timer = logState.play, n = logState.visible[target];
+        Promise.resolve(gotoLogLine(n, 'play')).then(function (drawn) {
+          if (logState.play !== timer) { return; }
+          if (logState.asserts.has(n)) {
+            var stopped = '停在 ASSERT（第 ' + n + ' 行）。';
+            setLogPlay(false, '自動播放已暫停。' + stopped + (drawn === false ? '路徑查詢失敗，可以重試。' : ''));
+            toast(stopped);
+          } else if (drawn === false) {
+            setLogPlay(false, '自動播放已暫停。第 ' + n + ' 行路徑查詢失敗，可以重試。');
+          } else if (visibleIndex(n) >= logState.visible.length - 1) {
+            setLogPlay(false, '自動播放結束。');
+          } else { schedule(null); }
+        });
+      }
+    } else if (wasPlaying) {
+      announceLog(message || '自動播放已暫停。');
     }
     var b = $('log-play');
-    b.setAttribute('aria-pressed', String(!!logState.play));
+    var playing = !!logState.play;
+    b.setAttribute('aria-pressed', String(playing));
     b.textContent = logState.play ? '⏸ 停止' : '▶ 自動';
+    if (playing !== wasPlaying) { $('detail-content').setAttribute('aria-live', playing ? 'off' : 'polite'); }
     updateLogButtons();
   }
 
-  function gotoLogLine(n) {
-    if (!logState.ticking && logState.play) { setLogPlay(false); }
+  function gotoLogLine(n, mode) {
+    if (mode !== 'play' && logState.play) { setLogPlay(false); }
     logToken++;
     $('log-route').textContent = '';
     $('log-boot-empty').hidden = true;
@@ -2249,6 +2298,12 @@
     var source = item && item.node || {};
     $('log-source').textContent = item ? (KIND_LABEL[source.kind] || source.kind || '') + ' ' +
       (source.name || '') + '　' + (logAt(item) || '無檔案位置') : '尚未對到原始碼';
+    if (!mode) {
+      var line = logState.lines[n - 1], summary = line.slice(0, 160).trim();
+      announceLog('第 ' + n + ' 行。' + (summary || (line.trim() ? '行首空白' : '空白行')) +
+        (summary && line.length > 160 ? '…' : '') + '。' +
+        (item ? '對照' + (KIND_LABEL[source.kind] || '節點') + ' ' + (source.name || item.id) + '。' : '尚未對到原始碼。'));
+    }
     var alt = $('log-alt');
     if (!item) {
       alt.hidden = false;
@@ -2270,8 +2325,8 @@
         (open && item.more ? '<span class="tb-muted">另有 ' + item.more + ' 個未列出</span>' : '');
       alt.classList.toggle('cf-open', !!open);
     } else { alt.hidden = true; }
-    if (!shown || (!item && logState.asserts.has(n))) { clearLogMarks(); clearInspector(); return; }
-    showLogTarget(shown.node || { id: shown.id }, shown);
+    if (!shown) { clearLogTarget(); return; }
+    return showLogTarget(shown.node || { id: shown.id }, shown);
   }
 
   function bootRoute(node, phase) {
@@ -2279,9 +2334,8 @@
     var routes = logState.routes;
     if (Object.hasOwn(routes, key)) { return Promise.resolve(routes[key]); }
     return api('/api/boot-paths', { platform: state.platform, node: node.id, phase: phase || '' }).then(function (r) {
-      var route = (r.paths || [])[0] || null;
-      routes[key] = route;
-      return route;
+      routes[key] = r;
+      return r;
     });
   }
 
@@ -2293,22 +2347,26 @@
     var epoch = graphEpoch;   // 清空畫布／復原 after the request: its answer must not draw on the new canvas
     function current() { return token === logToken && epoch === graphEpoch && platform === state.platform && logOpen(); }
     var status = '查無階段路徑';
-    bootRoute(node, phase).then(function (route) {
+    return bootRoute(node, phase).then(function (result) {
       // No call path reaches the function (callbacks, function pointers): show it next to the module that
       // was loaded last before this line, with a dotted "輸出前最近載入" line that claims nothing about ownership.
       if (!current()) { return null; }
+      var route = (result.paths || [])[0];
       if (route) { status = '找到階段路徑'; }
+      if (result.truncated) { status += '（已達搜尋上限）'; }
       var owner = item.module;
       if (!route && phase && cy.getElementById('phase:' + phase).nonempty() && (!owner || owner === node.id)) {
-        status = '查無階段路徑，僅能依階段推定';
+        status += '，僅能依階段推定';
         // A module the dispatch order does not place (no FV / no path): tie it to its phase.
         return { nodes: [{ id: 'phase:' + phase }, node], edges: [{ src: 'phase:' + phase, dst: node.id, kind: 'log_phase',
           confidence: 'guess', at: '', code: '' }] };
       }
       if (route || !owner || owner === node.id) { return route; }
-      return bootRoute({ id: owner }, phase).then(function (base) {
+      return bootRoute({ id: owner }, phase).then(function (result) {
+        var base = (result.paths || [])[0];
+        if (result.truncated) { status += '，最近載入模組的路徑已達搜尋上限'; }
         if (!base) { return null; }
-        status = '查無階段路徑，僅能依最近載入模組推定';
+        status += '，僅能依最近載入模組推定';
         return { nodes: base.nodes.concat([node]), edges: base.edges.concat([{ src: owner, dst: node.id, kind: 'log_loaded',
           confidence: 'guess', at: '', code: '' }]) };
       });
@@ -2348,10 +2406,18 @@
       updateButtons();
     }).catch(function () {
       if (!current()) { return; }
-      clearLogMarks();
-      clearInspector();
+      clearLogTarget();
       $('log-route').innerHTML = '路徑查詢失敗 <button class="tb-btn tb-btn--sm" type="button" data-retry>重試</button>';
+      if (!logState.play) { announceLog('第 ' + logState.at + ' 行路徑查詢失敗，可以重試。'); }
+      return false;
     });
+  }
+
+  function clearLogTarget() {
+    clearLogMarks();
+    if (!$('log-keep').checked) { dropLogNodes([]); applyFilters(); }
+    clearInspector();
+    updateButtons();
   }
 
   // "保留走過的路徑" off: remove what the log player drew earlier, unless the user expanded or kept it.
@@ -2359,7 +2425,8 @@
     logState.added.forEach(function (id) {
       if (keep.indexOf(id) >= 0) { return; }
       var node = cy.getElementById(id);
-      if (node.empty() || state.expanded[id] || (state.expandedBy[id] || []).length || node.locked()) { return; }
+      if (node.empty()) { logState.added.delete(id); return; }
+      if (state.expanded[id] || (state.expandedBy[id] || []).length || node.locked()) { return; }
       if (id.indexOf('phase:') === 0) { return; }
       node.remove();
       logState.added.delete(id);
@@ -2380,6 +2447,7 @@
         loadToken++;
         loadingLog = null;
         $('log-stats').textContent = logState.stats || '';
+        announceLog('已取消比對。');
         toast('已取消比對。');
       }
       showLogInput(false);
@@ -2396,13 +2464,23 @@
       var request = beginLogLoad(file.name);
       if (!request) { return; }
       $('log-stats').textContent = '正在讀取 ' + request.name;
-      if (file.size > LOG_MAX_BYTES) { $('log-stats').textContent = request.name + ' 超過 256 MB'; toast('log 超過 256 MB，請先擷取需要的那一段。'); return; }
+      if (file.size > LOG_MAX_BYTES) {
+        loadingLog = null;
+        $('log-stats').textContent = request.name + ' 超過 256 MB';
+        announceLog($('log-stats').textContent);
+        toast('log 超過 256 MB，請先擷取需要的那一段。');
+        return;
+      }
       file.text().then(function (text) {
         if (!currentLoad(request)) { return; }
         $('log-input').value = '';
         loadLogText(text, request);
       }).catch(function () {
-        if (currentLoad(request)) { $('log-stats').textContent = '讀取失敗：' + request.name; }
+        if (currentLoad(request)) {
+          loadingLog = null;
+          $('log-stats').textContent = '讀取失敗：' + request.name;
+          announceLog($('log-stats').textContent);
+        }
       });
     });
     $('log-show-all').addEventListener('click', function () {
@@ -2415,22 +2493,20 @@
       refreshLogRows();
       if (showBootStart) { gotoLogLine(logState.at); }
       else if (logState.visible.length && logState.at > 0 && visibleIndex(logState.at) < 0) {
-        var playing = !!logState.play;
         var from = logState.at, i = visibleInsertionIndex(from);
         var before = logState.visible[i - 1], after = logState.visible[i];
         var to = after == null || (before != null && from - before < after - from) ? before : after;
         gotoLogLine(to);
         toast('已從第 ' + from + ' 行移至第 ' + to + ' 行');
-        if (playing && !logState.asserts.has(to)) { setLogPlay(true); }
       }
-      else { scrollLogTo(logState.at); }
+      else { scrollLogTo(logState.at); renderLogRows(); }
     });
     // Unticking 保留走過的路徑 tidies the canvas right away: only the current line's path stays (plus what
     // the user expanded or pinned), so the before/after can be compared on the same line.
     $('log-keep').addEventListener('change', function () {
       if (this.checked || !cy) { return; }
       var trail = cy.nodes('.cf-log-trail').map(function (n) { return n.id(); });
-      if (!trail.length) { return; }
+      if (!trail.length && !logState.added.size) { return; }
       var snap = snapshot();
       snap.log.keep = true;   // the box is already unticked here: Undo must bring it back ticked
       remember(snap);
@@ -2441,8 +2517,10 @@
     });
     $('log-prev').addEventListener('click', function () { stepLog(-1); });
     $('log-next').addEventListener('click', function () { stepLog(1); });
-    $('log-play').addEventListener('click', function () { setLogPlay(!logState.play); $('log-view').focus(); });
-    $('log-speed').addEventListener('change', function () { if (logState.play) { setLogPlay(true); } });
+    $('log-play').addEventListener('click', function () {
+      setLogPlay(!logState.play);
+      if (!logState.play) { $('log-view').focus(); }
+    });
     var searchTimer = null;
     $('log-q').addEventListener('input', function () {
       clearTimeout(searchTimer);
@@ -2464,11 +2542,11 @@
     $('log-q-prev').addEventListener('click', function () { stepLogSearch(-1); });
     $('log-q-next').addEventListener('click', function () { stepLogSearch(1); });
     $('log-route').addEventListener('click', function (ev) {
-      if (ev.target.closest('[data-retry]')) { gotoLogLine(logState.at); }
+      if (ev.target.closest('[data-retry]')) { gotoLogLine(logState.at, 'restore'); $('log-view').focus(); }
     });
     function stepAssert(dir) {
       var numbers = Array.from(logState.asserts);
-      if (!numbers.length) { return; }
+      if (!numbers.length || (numbers.length === 1 && numbers[0] === logState.at)) { return; }
       if (dir < 0) { numbers.reverse(); }
       gotoLogLine(numbers.find(function (n) { return dir * (n - logState.at) > 0; }) || numbers[0]);
     }
@@ -2482,12 +2560,13 @@
       setLogPlay(false);
       logToken++;
       logState.at = boot.start;
-      clearLogMarks();
-      clearInspector();
+      clearLogTarget();
       $('log-detail').hidden = $('log-view').hidden = $('log-nomatch').hidden = $('log-alt').hidden = true;
+      renderLogRows();
       $('log-route').textContent = '';
       $('log-boot-msg').textContent = '第 ' + boot.seq + ' 次開機沒有對到的行';
       $('log-boot-empty').hidden = false;
+      announceLog($('log-boot-msg').textContent + '。');
       updateLogButtons();
       updateLogSearchCount();
     });
@@ -2498,12 +2577,13 @@
       $('log-view').focus();
     });
     $('log-view').addEventListener('scroll', function () { requestAnimationFrame(renderLogRows); });
+    $('log-view').addEventListener('focus', function () { if (logState.play) { setLogPlay(false); } });
     $('log-rows').addEventListener('click', function (ev) {
       var row = ev.target.closest('[data-n]');
       if (row) { gotoLogLine(+row.dataset.n); $('log-view').focus(); }
     });
     $('log-alt').addEventListener('click', function (ev) {
-      if (ev.target.closest('[data-alt-more]')) { logState.altOpen = !logState.altOpen; gotoLogLine(logState.at); return; }
+      if (ev.target.closest('[data-alt-more]')) { logState.altOpen = !logState.altOpen; gotoLogLine(logState.at, 'restore'); return; }
       var b = ev.target.closest('[data-alt]'), item = logState.map[logState.at];
       if (b && item && logCandidates(item)[+b.dataset.alt]) { pickLogCandidate(item, +b.dataset.alt); }
     });
@@ -2628,15 +2708,52 @@
   }
   function showError(err) { toast(err.message || String(err), 'danger'); }
 
-  var platformLoad = 0;
+  var platformLoad = 0, platformStatus = 'loading', platformSelection;
+  var jobTimer = null, indexJob = null, indexStarting = false, platformRefreshJob = null;
+
+  function updatePlatformControls() {
+    var ready = platformStatus === 'ready', select = $('platform');
+    var indexing = indexStarting || (indexJob && indexJob.state === 'running');
+    select.disabled = !ready || !select.options.length;
+    $('btn-index').disabled = !ready || !state.platform || !!indexing;
+    document.querySelectorAll('[data-requires-index]').forEach(function (b) { b.disabled = !ready || !state.indexed; });
+    $('index-label').textContent = state.indexed ? '重建索引' : '建立索引';
+    var message = '', hint = '', action = '';
+    if (platformStatus === 'loading') {
+      message = hint = '正在載入平台…';
+    } else if (platformStatus === 'error') {
+      message = '無法載入平台清單。';
+      hint = '請重新載入平台清單。';
+      action = '重新載入';
+    } else if (!state.platform) {
+      message = '還沒有平台。';
+      hint = '請先新增平台。';
+      action = '新增平台';
+    } else if (!state.indexed) {
+      if (indexing && (indexStarting || indexJob.platform === state.platform)) {
+        message = hint = '正在建立索引…';
+      } else {
+        message = '這個平台還沒有索引。';
+        hint = indexing ? '請等目前的索引工作完成，再建立索引。' : '請先建立索引。';
+        if (!indexing) { action = '建立索引'; }
+      }
+    }
+    $('empty').classList.toggle('tb-hidden', !message);
+    if ($('empty-message').textContent !== message) { $('empty-message').textContent = message; }
+    $('empty-action').hidden = !action;
+    $('empty-action').textContent = action;
+    $('index-required').hidden = !hint;
+    $('index-required').textContent = hint;
+  }
+
   function switchPlatform(name) {
     if (state.platform === name) { return; }
     var previous = state.platform;
     state.platform = name;
     state.indexed = false;
     loadToken++;
-    logToken++;
-    setLogPlay(false);
+    loadingLog = null;
+    setLogOpen(false);
     logState = emptyLogState();
     history = [];
     redoHistory = [];
@@ -2648,6 +2765,8 @@
     $('log-input-box').hidden = $('log-find').hidden = $('log-alt').hidden = true;
     $('log-empty').hidden = false;
     $('log-stats').textContent = previous && name ? '已切換至 ' + name + '，請載入此平台的 log' : '';
+    announceLog('');
+    $('log-search-announcement').textContent = '';
     showBoots([]);
     refreshLogRows();
     updateLogSearchCount();
@@ -2657,6 +2776,15 @@
 
   function loadPlatforms(select) {
     var revision = ++platformLoad;
+    function finishLoad() {
+      platformStatus = 'ready';
+      updatePlatformControls();
+    }
+    platformSelection = select;
+    platformRefreshJob = null;
+    platformStatus = 'loading';
+    updatePlatformControls();
+    updateButtons();
     return api('/api/platforms').then(function (r) {
       if (revision !== platformLoad) { return; }
       var sel = $('platform');
@@ -2666,40 +2794,41 @@
       var saved = select || (function () { try { return localStorage.getItem('cf.platform'); } catch (e) { return null; } })();
       if (saved && r.platforms.some(function (p) { return p.name === saved; })) { sel.value = saved; }
       switchPlatform(sel.value);
-      showJob(r.job);
       var current = r.platforms.filter(function (p) { return p.name === state.platform; })[0];
       state.indexed = !!(current && current.indexed);
       state.graphQueries = r.graphQueries === true;
       state.bootPaths = r.bootPaths === true;
-      var empty = $('empty');
-      if (!r.platforms.length) {
-        empty.textContent = '還沒有平台。請在「平台管理」新增平台。';
-        empty.classList.remove('tb-hidden');
-      } else if (current && !current.indexed) {
-        empty.textContent = '這個平台還沒有索引。請在「平台管理」重建索引。';
-        empty.classList.remove('tb-hidden');
-      } else {
-        empty.classList.add('tb-hidden');
-      }
+      showJob(r.job);
       history = [];
       redoHistory = [];
       search();
       state.phaseStats = {};
-      if (!state.indexed) { return showView('', true); }
+      if (!state.indexed) { finishLoad(); resetGraph(); updateButtons(); return; }
       var platform = state.platform;
       return api('/api/stats', { platform: platform }).then(function (r) {
         if (revision === platformLoad && platform === state.platform) { state.phaseStats = r.stats.phases || {}; }
-      }).catch(function () { /* older server: no sizes */ }).then(function () { if (revision === platformLoad) { return showView(state.phase, true); } });
+      }).catch(function () { /* older server: no sizes */ }).then(function () {
+        if (revision !== platformLoad) { return; }
+        finishLoad();
+        return showView(state.phase, true);
+      });
+    }, function (err) {
+      if (revision !== platformLoad) { return; }
+      platformStatus = 'error';
+      updatePlatformControls();
+      updateButtons();
+      throw err;
     });
   }
 
-  var jobTimer = null;
   function showJob(job) {
     var el = $('job');
+    indexJob = job;
+    clearTimeout(jobTimer);
+    updatePlatformControls();
     if (!job || job.state === 'idle') { el.textContent = ''; return; }
     if (job.state === 'running') {
       el.textContent = '索引中（' + job.platform + '）：' + (job.message || job.stage || '');
-      clearTimeout(jobTimer);
       jobTimer = setTimeout(function () {
         api('/api/job').then(function (r) {
           showJob(r.job);
@@ -2721,13 +2850,19 @@
   // A finished index refreshes the platform list only. The canvas being looked at stays: a platform that had
   // no index yet loads at once, the one on screen offers 套用新索引, another platform changes nothing here.
   function indexDone(job) {
-    var mine = job.platform === state.platform;
-    if (mine && !state.indexed) { loadPlatforms(state.platform).catch(showError); return; }
+    if (job.platform === state.platform && !state.indexed) { loadPlatforms(state.platform).catch(showError); return; }
+    var revision = platformLoad;
+    platformRefreshJob = null;
     refreshPlatformList().then(function () {
-      if (!mine) { return; }
+      if (revision !== platformLoad || job.platform !== state.platform) { return; }
       $('job').innerHTML = esc('索引完成（' + job.platform + '，' + job.seconds + ' 秒），畫布仍是舊索引。') +
         ' <button class="tb-btn tb-btn--sm" type="button" data-apply-index>套用新索引</button>';
-    }).catch(showError);
+    }).catch(function (err) {
+      if (revision !== platformLoad) { return; }
+      platformRefreshJob = job;
+      $('job').innerHTML = '無法載入平台清單。 <button class="tb-btn tb-btn--sm" type="button" data-retry-platforms>重新載入</button>';
+      showError(err);
+    });
   }
 
   function refreshPlatformList() {
@@ -2743,7 +2878,13 @@
   }
 
   function startIndex(name) {
-    api('/api/index', null, { platform: name }).then(function (r) { showJob(r.job); }).catch(showError);
+    if (indexStarting) { return; }
+    indexStarting = true;
+    updatePlatformControls();
+    api('/api/index', null, { platform: name }).then(function (r) { showJob(r.job); }).catch(showError).finally(function () {
+      indexStarting = false;
+      updatePlatformControls();
+    });
   }
 
   function pref(key, value) {
@@ -2871,15 +3012,15 @@
     DOCKS.forEach(function (side) {
       var pinned = !mode || dockPinned(mode, side);
       body.classList.toggle('cf-auto-' + side, !pinned);
-      if (!pinned) { dockEl(side).classList.remove('cf-peek'); }
+      if (!pinned) { dockEl(side).classList.remove('cf-peek'); body.classList.remove('cf-peeking-' + side); }
       document.querySelectorAll('[data-pin="' + side + '"]').forEach(function (b) {
         b.setAttribute('aria-pressed', String(pinned));
-        b.textContent = pinned ? '已固定' : '固定';
-        b.title = pinned ? '取消固定：滑鼠離開後收到畫面邊緣' : '固定在畫面上，不會自己收起來';
+        b.setAttribute('aria-label', pinned ? '取消固定' : '固定');
+        b.title = pinned ? '已固定。按一下取消固定：滑鼠離開後收到畫面邊緣' : '固定在畫面上，不會自己收起來';
       });
     });
     if (changed && mode && DOCKS.some(autoDock)) {
-      $('edge-hint').textContent = '面板已收到畫面邊緣，滑鼠移過去就會展開；按「固定」讓它不再自動收起。';
+      $('edge-hint').textContent = '面板已收到畫面邊緣，滑鼠移到邊緣就會展開；按圖釘固定，就不會自己收起來。';
       $('edge-hint').hidden = false;
       clearTimeout(applyDocks.hintTimer);
       applyDocks.hintTimer = setTimeout(function () { $('edge-hint').hidden = true; }, 3500);
@@ -2890,6 +3031,7 @@
     if (!autoDock(side)) { return; }
     var el = dockEl(side);
     el.classList.add('cf-peek');
+    document.body.classList.add('cf-peeking-' + side);
     clearTimeout(el.cfHide);
     if (ms) { el.cfHide = setTimeout(function () { hideDock(side); }, ms); }
   }
@@ -2899,8 +3041,16 @@
     if (!autoDock(side) || el.matches(':hover') || el.querySelector('details[open], .cf-resizing') ||
       el.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) { return; }
     el.classList.remove('cf-peek');
+    document.body.classList.remove('cf-peeking-' + side);
   }
   function initDocks() {
+    // Thin sensors on the four window edges: the panel's own visible strip can sit under other layers
+    // (or off-screen when the page is scrolled), so the edge itself opens the panel.
+    document.querySelectorAll('[data-edge]').forEach(function (edge) {
+      var side = edge.dataset.edge;
+      edge.addEventListener('pointerenter', function () { peekDock(side); });
+      edge.addEventListener('pointerdown', function (ev) { ev.preventDefault(); peekDock(side); });
+    });
     DOCKS.forEach(function (side) {
       var el = dockEl(side);
       el.addEventListener('pointerenter', function (ev) { if (ev.pointerType !== 'touch') { peekDock(side); } });
@@ -3027,6 +3177,7 @@
     document.addEventListener('tb-theme-change', function () { cy.style(graphStyle()); buildLegend(); });
 
     $('job').addEventListener('click', function (ev) {
+      if (ev.target.closest('[data-retry-platforms]') && platformRefreshJob) { indexDone(platformRefreshJob); return; }
       if (!ev.target.closest('[data-apply-index]')) { return; }
       $('job').textContent = '';
       logState.routes = {};
@@ -3039,6 +3190,7 @@
     // Re-indexing takes minutes on a real platform, so ask first (the button sits next to the platform picker).
     $('btn-index').addEventListener('click', function () {
       if (!state.platform) { return; }
+      if (!state.indexed) { startIndex(state.platform); return; }
       $('index-msg').textContent = '平台「' + state.platform + '」會重新掃描整個建置集，大型平台要幾分鐘。重建期間舊索引照常可以查。';
       $('dlg-index').returnValue = '';
       $('dlg-index').showModal();
@@ -3104,7 +3256,7 @@
       }
       var onCanvas = !typing && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !document.querySelector('dialog[open]') &&
         !ev.target.closest('button, a, summary, select, details, [role="button"], [role="separator"], #detail, #log-panel');
-      if (onCanvas && state.indexed) {
+      if (onCanvas && platformStatus === 'ready' && state.indexed) {
         var picked = state.selected && cy.getElementById(state.selected), handled = true;
         if (ev.key === '/') {
           setSearchOpen(true);
@@ -3251,11 +3403,21 @@
     });
     var link = readHash();
     if (link.p) { state.phase = PHASES.indexOf(link.ph) >= 0 ? link.ph : ''; }
-    loadPlatforms(link.p || undefined).then(function () {
-      hashReady = true;
-      if (link.p && link.p === state.platform && state.indexed) { return restoreHash(link); }
-      writeHash(true);
-    }).catch(function (err) { hashReady = true; showError(err); });
+    function loadInitialPlatforms(select) {
+      loadPlatforms(select).then(function () {
+        hashReady = true;
+        if (link.p && link.p === state.platform && state.indexed) { return restoreHash(link); }
+        writeHash(true);
+      }).catch(showError);
+    }
+    $('empty-action').addEventListener('click', function () {
+      if (platformStatus === 'error') {
+        if (hashReady) { loadPlatforms(platformSelection).catch(showError); }
+        else { loadInitialPlatforms(platformSelection); }
+      } else if (!state.platform) { $('btn-add').click(); }
+      else { $('btn-index').click(); }
+    });
+    loadInitialPlatforms(link.p || undefined);
     window.addEventListener('hashchange', function () {
       if (location.hash !== linkHash()) { location.reload(); }
     });

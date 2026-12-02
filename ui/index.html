@@ -17,14 +17,14 @@
   <header class="cf-top">
     <div class="cf-brand tb-hide-embedded"><i data-tb-icon="git-branch" data-size="17"></i>Code Flow</div>
     <label class="cf-inline">平台
-      <select id="platform" class="tb-select" aria-label="平台"></select>
+      <select id="platform" class="tb-select" aria-label="平台" disabled></select>
     </label>
     <span id="job" class="tb-small tb-muted" role="status"></span>
     <span class="tb-spacer"></span>
     <details class="cf-menu">
       <summary class="tb-btn tb-btn--sm">平台管理 <span aria-hidden="true">▾</span></summary>
       <div class="cf-menu-popover">
-        <button id="btn-index" class="tb-btn tb-btn--sm" type="button"><i data-tb-icon="refresh-cw"></i>重建索引</button>
+        <button id="btn-index" class="tb-btn tb-btn--sm" type="button" aria-describedby="index-required" disabled><i data-tb-icon="refresh-cw"></i><span id="index-label">建立索引</span></button>
         <button id="btn-add" class="tb-btn tb-btn--sm" type="button"><i data-tb-icon="plus"></i>新增平台</button>
       </div>
     </details>
@@ -35,8 +35,8 @@
     <div class="cf-dock-left" data-dock="left">
     <aside class="cf-side" id="search-panel" aria-label="搜尋與篩選">
       <div class="tb-field">
-        <div class="cf-dock-label"><label for="q">搜尋索引</label><button class="tb-btn tb-btn--sm cf-pin" type="button" data-pin="left" aria-pressed="false">固定</button></div>
-        <input id="q" class="tb-input" type="search" placeholder="函式、模組、Debug 字串…" autocomplete="off">
+        <div class="cf-dock-label"><label for="q">搜尋索引</label><button class="tb-btn tb-btn--sm tb-btn--icon cf-pin" type="button" data-pin="left" aria-pressed="false" aria-label="固定"><svg class="cf-pin-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M9 3h6l-1 6 4 4v2h-5v6l-1 1-1-1v-6H6v-2l4-4z"/></svg></button></div>
+        <input id="q" class="tb-input" type="search" placeholder="函式、模組、Debug 字串…" autocomplete="off" aria-describedby="index-required" data-requires-index disabled>
       </div>
       <ul id="results" class="cf-results" aria-live="polite"></ul>
       <details class="cf-side-filters" id="filters">
@@ -66,22 +66,23 @@
         <div class="cf-tool-group" role="group" aria-label="導覽">
         <button id="btn-left" class="tb-btn tb-btn--sm" type="button" aria-controls="search-panel" aria-expanded="true"
           title="搜尋與篩選側欄">☰ 側欄</button>
-        <div id="phase-pick" class="cf-phase-controls">
+        <div id="phase-pick" class="cf-phase-controls" aria-describedby="index-required">
           <span class="cf-tool-label" id="phase-pick-label">跳到階段</span>
           <div class="tb-seg" role="group" aria-labelledby="phase-pick-label" title="在目前的畫布上跳到該階段（不清空）">
-            <button class="tb-seg__btn" type="button" data-phase="" aria-pressed="true" title="SEC → PEI → DXE → BDS 的概覽">開機概覽</button>
-            <button class="tb-seg__btn" type="button" data-phase="SEC" aria-pressed="false">SEC</button>
-            <button class="tb-seg__btn" type="button" data-phase="PEI" aria-pressed="false">PEI</button>
-            <button class="tb-seg__btn" type="button" data-phase="DXE" aria-pressed="false">DXE</button>
-            <button class="tb-seg__btn" type="button" data-phase="BDS" aria-pressed="false">BDS</button>
+            <button class="tb-seg__btn" type="button" data-phase="" aria-pressed="true" title="SEC → PEI → DXE → BDS 的概覽" disabled>開機概覽</button>
+            <button class="tb-seg__btn" type="button" data-phase="SEC" aria-pressed="false" disabled>SEC</button>
+            <button class="tb-seg__btn" type="button" data-phase="PEI" aria-pressed="false" disabled>PEI</button>
+            <button class="tb-seg__btn" type="button" data-phase="DXE" aria-pressed="false" disabled>DXE</button>
+            <button class="tb-seg__btn" type="button" data-phase="BDS" aria-pressed="false" disabled>BDS</button>
           </div>
           <button class="tb-btn tb-btn--sm" type="button" data-phase="SMM" aria-pressed="false"
-            aria-label="SMM（系統管理模式）" title="跳到系統管理模式的模組清單">SMM 模式</button>
+            aria-label="SMM（系統管理模式）" title="跳到系統管理模式的模組清單" disabled>SMM 模式</button>
           <button id="btn-only-phase" class="tb-btn tb-btn--sm" type="button" hidden
             title="清掉其他階段，只留這個階段重新展開（可復原；熟手也可 Shift＋點階段）">只看</button>
         </div>
         <button id="btn-log" class="tb-btn tb-btn--sm" type="button" aria-pressed="false" aria-controls="log-panel"
-          title="貼上開機 log，逐行看每一行是哪裡印的">開機 log</button>
+          title="貼上開機 log，逐行看每一行是哪裡印的" aria-describedby="index-required" data-requires-index disabled>開機 log</button>
+        <span id="index-required" class="tb-small tb-muted">正在載入平台…</span>
         </div>
         <div class="cf-tool-group" role="group" aria-label="編輯">
         <button id="btn-back" class="tb-btn tb-btn--sm" type="button" title="復原（Ctrl+Z）" disabled><i data-tb-icon="history"></i>復原</button>
@@ -107,24 +108,27 @@
                 <option value="100">100</option><option value="200">200</option><option value="500">500</option><option value="0">無上限</option>
               </select>
             </label>
-            <button id="btn-collapse-all" class="tb-btn tb-btn--sm" type="button">全部收合</button>
+            <button id="btn-collapse-all" class="tb-btn tb-btn--sm" type="button" data-requires-index disabled>全部收合</button>
             <button id="btn-unhide" class="tb-btn tb-btn--sm" type="button" disabled>顯示隱藏節點</button>
             <button id="btn-clear" class="tb-btn tb-btn--sm" type="button" title="清空畫布（可復原）" disabled>清空畫布</button>
-            <button id="btn-png" class="tb-btn tb-btn--sm" type="button">匯出 PNG</button>
-            <button id="btn-link" class="tb-btn tb-btn--sm" type="button" title="網址會帶目前的平台、展開的節點和選取，可以貼給同事">複製畫面連結</button>
-            <button id="btn-json" class="tb-btn tb-btn--sm" type="button">匯出 JSON</button>
-            <button id="btn-import" class="tb-btn tb-btn--sm" type="button">匯入 JSON</button>
+            <button id="btn-png" class="tb-btn tb-btn--sm" type="button" aria-describedby="index-required" data-requires-index disabled>匯出 PNG</button>
+            <button id="btn-link" class="tb-btn tb-btn--sm" type="button" title="網址會帶目前的平台、展開的節點和選取，可以貼給同事" data-requires-index disabled>複製畫面連結</button>
+            <button id="btn-json" class="tb-btn tb-btn--sm" type="button" aria-describedby="index-required" data-requires-index disabled>匯出 JSON</button>
+            <button id="btn-import" class="tb-btn tb-btn--sm" type="button" data-requires-index disabled>匯入 JSON</button>
             <input id="file-json" type="file" accept=".json,application/json" hidden>
             <button id="btn-max" class="tb-btn tb-btn--sm" type="button" aria-pressed="false"><span>全視窗</span></button>
             <button id="btn-full" class="tb-btn tb-btn--sm" type="button" aria-pressed="false"><span>全螢幕</span></button>
           </div>
         </details>
         </div>
-        <button class="tb-btn tb-btn--sm cf-pin" type="button" data-pin="top" aria-pressed="false">固定</button>
+        <button class="tb-btn tb-btn--sm tb-btn--icon cf-pin" type="button" data-pin="top" aria-pressed="false" aria-label="固定"><svg class="cf-pin-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M9 3h6l-1 6 4 4v2h-5v6l-1 1-1-1v-6H6v-2l4-4z"/></svg></button>
       </div>
       <div class="cf-workspace">
         <div id="graph" class="cf-graph" tabindex="0" role="application" aria-label="流程圖" aria-describedby="graph-keys"></div>
-        <div id="empty" class="cf-empty tb-hidden"></div>
+        <div id="empty" class="cf-empty">
+          <p id="empty-message" role="status">正在載入平台…</p>
+          <button id="empty-action" class="tb-btn tb-btn--primary" type="button" hidden></button>
+        </div>
         <div id="clear-hint" class="cf-empty" hidden>搜尋節點加入畫布，或選擇上方的開機階段。</div>
         <div id="selection-bar" class="cf-selection-bar" role="group" aria-label="批次節點操作" hidden>
           <span id="selection-count"></span>
@@ -133,11 +137,11 @@
           <button id="btn-hide-selection" class="tb-btn tb-btn--sm" type="button">隱藏</button>
         </div>
         <div class="cf-viewport-tools" role="group" aria-label="畫布視角">
-          <button id="btn-zoom-out" class="tb-btn tb-btn--sm" type="button" aria-label="縮小">−</button>
-          <button id="btn-zoom-in" class="tb-btn tb-btn--sm" type="button" aria-label="放大">＋</button>
+          <button id="btn-zoom-out" class="tb-btn tb-btn--sm" type="button" aria-label="縮小" data-requires-index disabled>−</button>
+          <button id="btn-zoom-in" class="tb-btn tb-btn--sm" type="button" aria-label="放大" data-requires-index disabled>＋</button>
           <button id="btn-center" class="tb-btn tb-btn--sm" type="button" disabled>定位</button>
-          <button id="btn-fit" class="tb-btn tb-btn--sm" type="button" title="把畫布上所有節點縮放到畫面內（F）">縮放至全圖</button>
-          <button id="btn-relayout" class="tb-btn tb-btn--sm" type="button">重排</button>
+          <button id="btn-fit" class="tb-btn tb-btn--sm" type="button" title="把畫布上所有節點縮放到畫面內（F）" data-requires-index disabled>縮放至全圖</button>
+          <button id="btn-relayout" class="tb-btn tb-btn--sm" type="button" data-requires-index disabled>重排</button>
         </div>
         <details class="cf-legend-pop" id="legend-pop">
           <summary class="tb-btn tb-btn--sm" title="節點顏色與連線樣式">? 圖例</summary>
@@ -150,7 +154,7 @@
           <div class="cf-detail-scroll">
           <div class="cf-detail-header">
             <div><span id="detail-kind"></span><h2 id="detail-heading" tabindex="-1"></h2></div>
-            <span class="cf-detail-btns"><button class="tb-btn tb-btn--sm cf-pin" type="button" data-pin="right" aria-pressed="false">固定</button><button id="detail-close" class="tb-btn tb-btn--sm" type="button" aria-label="關閉細節">×</button></span>
+            <span class="cf-detail-btns"><button class="tb-btn tb-btn--sm tb-btn--icon cf-pin" type="button" data-pin="right" aria-pressed="false" aria-label="固定"><svg class="cf-pin-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M9 3h6l-1 6 4 4v2h-5v6l-1 1-1-1v-6H6v-2l4-4z"/></svg></button><button id="detail-close" class="tb-btn tb-btn--sm" type="button" aria-label="關閉細節">×</button></span>
           </div>
           <div class="cf-actions" id="detail-actions"></div>
           <div class="tb-seg cf-detail-tabs" id="detail-tabs" role="group" aria-label="細節檢視">
@@ -172,7 +176,7 @@
           <span id="log-stats" class="tb-small tb-muted"></span>
           <select id="log-boot" class="tb-select tb-select--sm cf-log-boot" title="這份 log 裡的每一次開機（DXE 之後又載入 PEIM＝新的一次）" aria-label="跳到第幾次開機" hidden></select>
           <span class="tb-spacer"></span>
-          <label class="cf-inline tb-small"><input type="checkbox" id="log-only">只看對到的行</label>
+          <label class="cf-inline tb-small"><input type="checkbox" id="log-only">只顯示已對照行與 ASSERT</label>
           <label class="cf-inline tb-small" title="取消時，畫布只留目前這一行的路徑"><input type="checkbox" id="log-keep" checked>保留走過的路徑</label>
           <button id="log-prev" class="tb-btn tb-btn--sm" type="button" title="上一行（↑）" disabled>▲</button>
           <button id="log-next" class="tb-btn tb-btn--sm" type="button" title="下一行（↓）" disabled>▼</button>
@@ -183,7 +187,7 @@
           <button id="log-load" class="tb-btn tb-btn--sm" type="button">開啟檔案…</button>
           <button id="log-paste" class="tb-btn tb-btn--sm" type="button">貼上</button>
           <input id="log-file" type="file" accept=".log,.txt,text/plain" hidden>
-          <button class="tb-btn tb-btn--sm cf-pin" type="button" data-pin="bottom" aria-pressed="false">固定</button>
+          <button class="tb-btn tb-btn--sm tb-btn--icon cf-pin" type="button" data-pin="bottom" aria-pressed="false" aria-label="固定"><svg class="cf-pin-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M9 3h6l-1 6 4 4v2h-5v6l-1 1-1-1v-6H6v-2l4-4z"/></svg></button>
           <button id="log-close" class="tb-btn tb-btn--sm" type="button" aria-label="關閉 log 面板">×</button>
         </div>
         <div id="log-input-box" class="cf-log-input" hidden>
@@ -197,10 +201,11 @@
           <input id="log-q" class="tb-input tb-input--sm" type="search" placeholder="搜尋 log 文字或函式名稱（Enter 下一個、Shift+Enter 上一個）" aria-label="搜尋 log">
           <button id="log-q-prev" class="tb-btn tb-btn--sm" type="button" title="上一個（Shift+Enter）" disabled>▲</button>
           <button id="log-q-next" class="tb-btn tb-btn--sm" type="button" title="下一個（Enter）" disabled>▼</button>
-          <button id="log-assert-prev" class="tb-btn tb-btn--sm" type="button" disabled>上一個 ASSERT</button>
-          <button id="log-assert-next" class="tb-btn tb-btn--sm" type="button" disabled>下一個 ASSERT</button>
+          <button id="log-assert-prev" class="tb-btn tb-btn--sm" type="button" title="跳到上一個 ASSERT 行（依 log 原文，含未對到原始碼的）" disabled>◀ 上一個 ASSERT</button>
+          <button id="log-assert-next" class="tb-btn tb-btn--sm" type="button" title="跳到下一個 ASSERT 行（依 log 原文，含未對到原始碼的）" disabled>▶ 下一個 ASSERT</button>
+          <span id="log-assert-count" class="tb-muted"></span>
           <span id="log-q-count" class="tb-muted"></span>
-          <span id="log-route" class="cf-log-route tb-small tb-muted" aria-live="polite"></span>
+          <span id="log-route" class="cf-log-route tb-small tb-muted"></span>
         </div>
         <div id="log-boot-empty" class="cf-log-empty" hidden><span id="log-boot-msg"></span>
           <button id="log-boot-all" class="tb-btn tb-btn--sm" type="button">查看本段原始 log</button></div>
@@ -214,9 +219,16 @@
           <pre id="log-full" class="tb-log" tabindex="0"></pre>
         </details>
       </section>
+      <div id="log-announcement" class="tb-sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div id="log-search-announcement" class="tb-sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <nav id="crumbs" class="cf-crumbs" aria-label="目前路徑"></nav>
     </main>
   </div>
+
+  <div class="cf-edge cf-edge-top" data-edge="top" aria-hidden="true"></div>
+  <div class="cf-edge cf-edge-left" data-edge="left" aria-hidden="true"></div>
+  <div class="cf-edge cf-edge-right" data-edge="right" aria-hidden="true"></div>
+  <div class="cf-edge cf-edge-bottom" data-edge="bottom" aria-hidden="true"></div>
 
   <dialog id="dlg-index" class="tb-dialog">
     <form method="dialog" class="cf-form">
