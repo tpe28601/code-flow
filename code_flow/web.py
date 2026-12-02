@@ -184,11 +184,29 @@ def open_local(path, line, how):
         return {"opened": text, "with": "explorer"}
     if how not in (None, "", "code"):
         raise ToolError("INVALID_ARGUMENTS", "with 只能是 code 或 explorer。")
-    editor = os.environ.get("CODE_FLOW_EDITOR") or shutil.which("code")
+    editor = find_editor()
     if not editor:
         raise ToolError("EDITOR_NOT_FOUND", "找不到 VS Code 的 code 指令（安裝時勾選加入 PATH，或設定 CODE_FLOW_EDITOR）。")
-    subprocess.Popen([editor, "-g", f"{text}:{line}"])
-    return {"opened": text, "line": line, "with": "code"}
+    try:
+        subprocess.Popen([editor, "-g", f"{text}:{line}"])
+    except OSError as e:
+        raise ToolError("EDITOR_FAILED", f"無法啟動編輯器 {editor}：{e}（可設定 CODE_FLOW_EDITOR 指向 code.cmd 或 Code.exe）。")
+    return {"opened": text, "line": line, "with": "code", "editor": editor}
+
+
+def find_editor():
+    """The editor command. On Windows VS Code's bin folder holds both `code` (a shell script for Git Bash /
+    WSL, which Windows cannot start) and `code.cmd`; some Python versions' shutil.which("code") returns the
+    script, so look for code.cmd / code.exe first."""
+    configured = os.environ.get("CODE_FLOW_EDITOR")
+    if configured:
+        return shutil.which(configured) or configured
+    names = ("code.cmd", "code.exe", "code") if os.name == "nt" else ("code",)
+    for name in names:
+        found = shutil.which(name)
+        if found and (os.name != "nt" or os.path.splitext(found)[1].lower() in (".cmd", ".exe", ".bat")):
+            return found
+    return None
 
 
 class LocalServer(ThreadingHTTPServer):

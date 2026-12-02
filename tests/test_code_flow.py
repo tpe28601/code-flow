@@ -1737,6 +1737,20 @@ class WebTests(Base):
             self.assertEqual(popen.call_count, 2)
             with self.assertRaises(ToolError):
                 web.open_local(Path("C:/a&b/x.c"), 1, "code")
+        # Windows: VS Code's bin holds an extensionless shell script `code` next to code.cmd; use code.cmd.
+        found = {"code.cmd": "C:/VSCode/bin/code.cmd", "code": "C:/VSCode/bin/code"}
+        with mock.patch.object(web.os, "name", "nt"), mock.patch.object(web.shutil, "which", side_effect=found.get), \
+                mock.patch.dict(web.os.environ, {"CODE_FLOW_EDITOR": ""}):
+            self.assertEqual(web.find_editor(), "C:/VSCode/bin/code.cmd")
+        with mock.patch.object(web.os, "name", "nt"), mock.patch.object(web.shutil, "which",
+                side_effect={"code": "C:/VSCode/bin/code"}.get), mock.patch.dict(web.os.environ, {"CODE_FLOW_EDITOR": ""}):
+            self.assertIsNone(web.find_editor())
+        # A launch that fails says so instead of an unexplained server error.
+        with mock.patch.object(web.subprocess, "Popen", side_effect=OSError("bad exe")), \
+                mock.patch.object(web.shutil, "which", return_value="code"), mock.patch.dict(web.os.environ, {"CODE_FLOW_EDITOR": ""}):
+            with self.assertRaises(ToolError) as err:
+                web.open_local(path, line, "code")
+            self.assertEqual(err.exception.code, "EDITOR_FAILED")
         # The page's route answers too (a node that is not in the build set is refused).
         body = json.dumps({"platform": "PlatformA", "file": "../outside.c", "with": "explorer"}).encode()
         status, _ = self.request("POST", "/api/open", body=body,

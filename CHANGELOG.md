@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.12] - 2026-12-02
+
+- 「以 Code 開啟」在 Windows 沒反應：VS Code 的 bin 資料夾同時有給 Git Bash 用的 `code`（無副檔名的 shell 腳本）和 `code.cmd`，部分 Python 版本的 `shutil.which("code")` 會回傳前者，Windows 無法執行。現在 Windows 先找 `code.cmd`／`code.exe`；啟動失敗時顯示原因（EDITOR_FAILED），不再是沒有說明的伺服器錯誤。
+
 ## [0.4.11] - 2026-12-02
 
 依第二輪 UI 審查修正：
