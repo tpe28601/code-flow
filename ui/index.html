@@ -186,8 +186,13 @@
           <input id="log-q" class="tb-input tb-input--sm" type="search" placeholder="搜尋 log 文字或函式名稱（Enter 下一個、Shift+Enter 上一個）" aria-label="搜尋 log">
           <button id="log-q-prev" class="tb-btn tb-btn--sm" type="button" title="上一個（Shift+Enter）" disabled>▲</button>
           <button id="log-q-next" class="tb-btn tb-btn--sm" type="button" title="下一個（Enter）" disabled>▼</button>
+          <button id="log-assert-prev" class="tb-btn tb-btn--sm" type="button" disabled>上一個 ASSERT</button>
+          <button id="log-assert-next" class="tb-btn tb-btn--sm" type="button" disabled>下一個 ASSERT</button>
           <span id="log-q-count" class="tb-muted"></span>
         </div>
+        <div id="log-boot-empty" class="cf-log-empty" hidden><span id="log-boot-msg"></span>
+          <button id="log-boot-all" class="tb-btn tb-btn--sm" type="button">查看本段原始 log</button></div>
+        <div id="log-route" class="tb-small tb-muted" aria-live="polite"></div>
         <div id="log-alt" class="cf-log-alt tb-small" hidden></div>
         <div id="log-empty" class="cf-log-empty tb-muted">開啟或貼上一份 DEBUG 開機 log。之後用 ↑ ↓ 一行一行看，畫布會標出那一行是哪個函式印的，以及從開機階段走到那裡的路徑。</div>
         <div id="log-nomatch" class="cf-log-empty cf-log-nomatch" hidden>這份 log 沒有對到目前平台的程式碼。

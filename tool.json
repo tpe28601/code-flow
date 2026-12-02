@@ -3,7 +3,7 @@
   "kind": "tool",
   "id": "code-flow",
   "name": "Code Flow",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "BIOS 開機流程圖（建置集、Protocol／PPI／Event）與給 code agent 的 MCP",
   "runtime": { "kind": "python", "min": "3.10" },
   "web": { "entry": "code_flow/web.py", "defaultPort": 8760, "health": "/api/health" },

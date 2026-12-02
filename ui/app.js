@@ -1722,7 +1722,9 @@
       linkPhases();
       return Promise.resolve();
     }
+    var epoch = graphEpoch;
     return api('/api/node', { platform: state.platform, node: id }).then(function (r) {
+      if (epoch !== graphEpoch) { return; }
       var n = r.node;
       addNode({ id: n.id, kind: n.kind, name: n.name, phase: n.phase, module: n.module, at: n.at });
       placeNear(cy.collection(), [n.id], 'out');
@@ -1768,7 +1770,12 @@
 
   // ---- 開機 log 對照：一行一行看 log，畫布標出那一行是哪裡印的 ----
   var LOG_ROW = 20, LOG_MAX_BYTES = 256 * 1024 * 1024;
-  var logState = { play: null, ticking: false, lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, stats: '', platform: '', boots: [], query: '', hits: [], hitSet: new Set() };
+  function emptyLogState() {
+    return { play: null, ticking: false, lines: [], map: {}, order: [], visible: [], asserts: new Set(),
+      at: -1, routes: {}, added: new Set(), stats: '', boots: [], query: '', hits: [], hitSet: new Set() };
+  }
+  var logState = emptyLogState();
+  var logToken = 0, loadToken = 0;
 
   function logOpen() { return !$('log-panel').hidden; }
 
@@ -1776,7 +1783,7 @@
     $('log-panel').hidden = !open;
     $('btn-log').setAttribute('aria-pressed', String(open));
     if (open && !logState.lines.length) { showLogInput(true); }
-    if (!open) { logState.token++; clearLogMarks(); setLogPlay(false); }   // a route still on its way must not move the canvas
+    if (!open) { logToken++; clearLogMarks(); setLogPlay(false); }   // a route still on its way must not move the canvas
   }
 
   function showLogInput(show) {
@@ -1819,22 +1826,32 @@
     return item.candidates || [];
   }
 
-  function loadLogText(text) {
-    if (!state.platform || !state.indexed) { toast('請先選一個已索引的平台。'); return; }
-    if (!text || !text.trim()) { return; }
-    // Its own counter: stepping through the old log while this one is mapped must not discard the result.
-    var platform = state.platform, token = ++logState.loadToken;
+  function beginLogLoad(name) {
+    var request = { platform: state.platform, token: ++loadToken, name: name };
     setLogPlay(false);
+    if (!state.platform || !state.indexed) { toast('請先選一個已索引的平台。'); return null; }
+    return request;
+  }
+
+  function currentLoad(request) {
+    return request.token === loadToken && request.platform === state.platform;
+  }
+
+  function loadLogText(text, request) {
+    if (!currentLoad(request)) { return; }
+    var platform = request.platform, prefix = request.name ? request.name + '｜' : '';
+    if (!text.trim()) { $('log-stats').textContent = prefix + '這份 log 沒有內容。'; return; }
     var lines = text.split(/\r\n|\r|\n/);   // like an editor: a lone CR ends a line too
     if (lines.length && lines[lines.length - 1] === '') { lines.pop(); }
     // A long log goes in pieces: each answer stays small, and the stats line shows how far it got.
     var CHUNK = 20000, items = [], counts = {}, mapped = 0, truncated = false, carry = null;
     function piece(from) {
-      if (token !== logState.loadToken || platform !== state.platform) { return Promise.resolve(false); }
+      if (!currentLoad(request)) { return Promise.resolve(false); }
       if (from >= lines.length || truncated) { return Promise.resolve(true); }
-      $('log-stats').textContent = '比對中… ' + Math.floor(from * 100 / lines.length) + '%';
+      $('log-stats').textContent = prefix + '比對中… ' + Math.floor(from * 100 / lines.length) + '%';
       return api('/api/logmap', null, { platform: platform, text: lines.slice(from, from + CHUNK).join('\n'),
         first: from + 1, state: carry }).then(function (r) {
+        if (!currentLoad(request)) { return false; }
         r.lines.forEach(function (item) { items.push(expandLogItem(item, r.nodes || [])); });
         Object.keys(r.counts || {}).forEach(function (k) { counts[k] = (counts[k] || 0) + r.counts[k]; });
         mapped += r.matched;
@@ -1844,19 +1861,24 @@
       });
     }
     piece(0).then(function (done) {
-      if (!done || token !== logState.loadToken || platform !== state.platform) { return; }
+      if (!done || !currentLoad(request)) { return; }
       var r = { lines: items, counts: counts, total: lines.length, matched: mapped, truncated: truncated };
-      logState.token++;
+      logToken++;
       clearLogMarks();
       logState.lines = lines;
       logState.map = {};
       r.lines.forEach(function (item) { logState.map[item.n] = item; });
-      logState.order = r.lines.map(function (item) { return item.n; });
+      logState.asserts = new Set();
+      logState.order = [];
+      lines.forEach(function (line, i) {
+        var n = i + 1;
+        if (line.indexOf('ASSERT') >= 0 && /\bASSERT\b/.test(line)) { logState.asserts.add(n); }
+        if (logState.map[n] || logState.asserts.has(n)) { logState.order.push(n); }
+      });
       logState.routes = {};
-      logState.platform = platform;
       logState.at = -1;
-      logState.stats = $('log-stats').textContent = '共 ' + r.total + ' 行，對到 ' + r.matched + ' 行（模組載入 ' + (counts.load || 0) +
-        '、訊息 ' + (counts.string || 0) + (counts.assert ? '、ASSERT ' + counts.assert : '') + '）' +
+      logState.stats = $('log-stats').textContent = prefix + '共 ' + r.total + ' 行，對到 ' + r.matched + ' 行（模組載入 ' + (counts.load || 0) +
+        '、訊息 ' + (counts.string || 0) + '）' + (logState.asserts.size ? '，ASSERT ' + logState.asserts.size + ' 行' : '') +
         (r.truncated ? '，太長只比對了前段' : '') + showBoots(splitBoots(lines));
       showLogInput(false);
       $('log-empty').hidden = true;
@@ -1864,15 +1886,15 @@
       $('log-find').hidden = false;
       refreshLogRows();
       runLogSearch();
-      // Start at the top (the first line that maps to code); End jumps to the end, the boot menu to a boot.
-      var asserts = r.lines.filter(function (item) { return item.kind === 'assert'; });
-      if (r.lines.length) { gotoLogLine(r.lines[0].n); }
-      if (asserts.length) { toast('這份 log 有 ' + asserts.length + ' 個 ASSERT（第一個在第 ' + asserts[0].n + ' 行）；搜尋 ASSERT 或按 End 到結尾。'); }
+      $('log-route').textContent = '';
+      $('log-alt').hidden = true;
+      if (logState.order.length) { gotoLogLine(logState.order[0]); }
+      if (logState.asserts.size) { toast('這份 log 有 ' + logState.asserts.size + ' 個 ASSERT（第一個在第 ' + logState.asserts.values().next().value + ' 行）。'); }
       $('log-view').focus();
     }).catch(function (err) {
       // Only the newest request of this platform reports: keep the last good result and say this one failed.
-      if (token !== logState.loadToken || platform !== state.platform) { return; }
-      $('log-stats').textContent = (logState.stats ? logState.stats + '。' : '') + '新的 log 比對失敗';
+      if (!currentLoad(request)) { return; }
+      $('log-stats').textContent = (logState.stats ? logState.stats + '。' : '') + prefix + '比對失敗';
       showError(err);
     });
   }
@@ -1890,21 +1912,23 @@
     }
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i].length > 1000 ? lines[i].slice(0, 1000) : lines[i];
-      if (BOOT_SESSION.test(line)) { continue; }
+
+      if (BOOT_SESSION.test(line)) {
+        if (cur && logState.asserts.has(i + 1)) { cur.asserts++; }
+        continue;
+      }
       if (line.indexOf('Loading PEIM') >= 0 && BOOT_PEIM.test(line)) {
         if (!cur || dxe) { start(i); }
         cur.peims++;
-        continue;
       }
       var m = line.indexOf('Loading driver') >= 0 && BOOT_DRIVER.exec(line);
       if (m) {
         if (!cur) { start(i); }
         dxe = true; cur.drivers++; cur.last = m[1];
-        continue;
       }
       if (!cur) { continue; }
       if (BOOT_COLD.test(line)) { cur.cold = true; }
-      if (line.indexOf('ASSERT') >= 0 && /\bASSERT\b/.test(line)) { cur.asserts++; }
+      if (logState.asserts.has(i + 1)) { cur.asserts++; }
     }
     boots.forEach(function (b, k) { b.end = k + 1 < boots.length ? boots[k + 1].start - 1 : lines.length; });
     return boots;
@@ -1936,6 +1960,8 @@
   }
 
   function refreshLogRows() {
+    $('log-boot-empty').hidden = true;
+    $('log-view').hidden = !logState.lines.length;
     var only = $('log-only').checked;
     logState.visible = only ? logState.order.slice() : logState.lines.map(function (_, i) { return i + 1; });
     $('log-rows').style.height = (logState.visible.length * LOG_ROW) + 'px';
@@ -1963,14 +1989,14 @@
     var html = '';
     for (var i = first; i < last; i++) {
       var n = logState.visible[i], item = logState.map[n];
-      var kind = item ? item.kind : 'none';
+      var kind = logState.asserts.has(n) ? 'assert' : item ? item.kind : 'none';
       var mark = { load: '▶', string: '●', assert: '⚠', none: '·' }[kind];
       var hit = logState.query && logState.hitSet.has(n);
       html += '<div class="cf-log-row cf-log-' + kind + (item && item.sure === false ? ' cf-log-guess' : '') +
         (hit ? ' cf-log-hit' : '') + (n === logState.at ? ' cf-on' : '') + '" data-n="' + n + '" role="option"' +
         ' aria-selected="' + (n === logState.at) + '"><span class="cf-log-num">' + n + '</span><span class="cf-log-mark">' + mark +
         '</span><span class="cf-log-text">' + markText(logState.lines[n - 1], hit) + '</span><span class="cf-log-to">' +
-        markText(logTargetText(item), hit) + '</span></div>';
+        markText(!item && kind === 'assert' ? '尚未對到原始碼' : logTargetText(item), hit) + '</span></div>';
     }
     // Rows flow normally below a top padding (the page's CSP forbids inline style attributes).
     rows.style.paddingTop = (first * LOG_ROW) + 'px';
@@ -2038,6 +2064,7 @@
   }
 
   function updateLogButtons() {
+    $('log-assert-prev').disabled = $('log-assert-next').disabled = !logState.asserts.size;
     var index = visibleIndex(logState.at);
     $('log-prev').disabled = index <= 0;
     $('log-next').disabled = index < 0 ? !logState.visible.length : index >= logState.visible.length - 1;
@@ -2078,7 +2105,8 @@
 
   // The mapped line at or before n: lines that match nothing keep the last known position.
   function logItemAt(n) {
-    for (var i = n; i > 0; i--) { if (logState.map[i]) { return logState.map[i]; } }
+    var boot = bootAt(n), start = boot ? boot.start : 1;
+    for (var i = n; i >= start; i--) { if (logState.map[i]) { return logState.map[i]; } }
     return null;
   }
 
@@ -2107,6 +2135,7 @@
         logState.ticking = true;
         gotoLogLine(logState.visible[0]);    // at the end (or nowhere): start again from the top
         logState.ticking = false;
+        if (logState.asserts.has(logState.at)) { setLogPlay(false); return; }
       }
       var pos = -1;
       var tick = function () {
@@ -2118,15 +2147,13 @@
         var speed = ($('log-speed').value || '100').split(':'), lines = Math.max(1, +speed[1] || 1);
         var target = Math.min(logState.visible.length - 1, i + lines);
         for (var k = i + 1; k < target; k++) {
-          var mid = logState.map[logState.visible[k]];
-          if (mid && mid.kind === 'assert') { target = k; break; }
+          if (logState.asserts.has(logState.visible[k])) { target = k; break; }
         }
         logState.ticking = true;
         gotoLogLine(logState.visible[target]);
         logState.ticking = false;
         pos = target;
-        var item = logState.map[logState.at];
-        if (item && item.kind === 'assert') { setLogPlay(false); toast('停在 ASSERT（第 ' + item.n + ' 行）。'); return; }
+        if (logState.asserts.has(logState.at)) { setLogPlay(false); toast('停在 ASSERT（第 ' + logState.at + ' 行）。'); return; }
         logState.play = setTimeout(tick, +speed[0] || 100);
       };
       logState.play = setTimeout(tick, +($('log-speed').value || '100').split(':')[0] || 100);
@@ -2138,6 +2165,10 @@
 
   function gotoLogLine(n) {
     if (!logState.ticking && logState.play) { setLogPlay(false); }
+    logToken++;
+    $('log-route').textContent = '';
+    $('log-boot-empty').hidden = true;
+    $('log-view').hidden = false;
     logState.at = n;
     if (logState.boots && logState.boots.length) {
       var inBoot = bootAt(n);
@@ -2147,11 +2178,11 @@
     renderLogRows();
     updateLogButtons();
     if (logState.query) { updateLogSearchCount(); }
-    var item = logState.map[n], shown = item || logItemAt(n);
+    var item = logState.map[n], shown = item || (!logState.asserts.has(n) && logItemAt(n));
     var alt = $('log-alt');
     if (!item) {
       alt.hidden = false;
-      alt.textContent = shown ? '第 ' + n + ' 行對不到程式碼，畫布停在第 ' + shown.n + ' 行的位置。' : '第 ' + n + ' 行對不到程式碼。';
+      alt.textContent = logState.asserts.has(n) ? '第 ' + n + ' 行 ASSERT 尚未對到原始碼。' : shown ? '第 ' + n + ' 行對不到程式碼，畫布停在第 ' + shown.n + ' 行的位置。' : '第 ' + n + ' 行對不到程式碼。';
     } else if (logCandidates(item).length) {
       alt.hidden = false;
       alt.innerHTML = (item.picked ? '已改看你選的函式，' : item.sure === false ? '這段文字不只一個地方會印，' : '') + '其他可能：' + item.candidates.map(function (c, i) {
@@ -2160,30 +2191,36 @@
           (c.module ? '<span class="cf-sub">（' + esc(c.module) + '）</span>' : '') + '</button>';
       }).join('、') + (item.more ? '（還有 ' + item.more + ' 個）' : '');
     } else { alt.hidden = true; }
-    if (!shown) { return; }
+    if (!shown || (!item && logState.asserts.has(n))) { clearLogMarks(); clearInspector(); return; }
     showLogTarget(shown.node || { id: shown.id }, shown);
   }
 
   function bootRoute(node, phase) {
     var key = node.id + '|' + (phase || '');
-    if (logState.routes[key]) { return Promise.resolve(logState.routes[key]); }
+    var routes = logState.routes;
+    if (Object.hasOwn(routes, key)) { return Promise.resolve(routes[key]); }
     return api('/api/boot-paths', { platform: state.platform, node: node.id, phase: phase || '' }).then(function (r) {
       var route = (r.paths || [])[0] || null;
-      logState.routes[key] = route;
+      routes[key] = route;
       return route;
-    }).catch(function () { return null; });
+    });
   }
 
   function showLogTarget(node, item) {
-    var token = ++logState.token, platform = state.platform;
+    var token = logToken, platform = state.platform;
     if (!logOpen()) { return; }
     var phase = (item.module && cy.getElementById(item.module).data('phase')) || node.phase || item.phase || '';
     phase = phase === 'SMM' || BOOT_PHASES.indexOf(phase) >= 0 ? phase : '';
+    function current() { return token === logToken && platform === state.platform && logOpen(); }
+    var status = '查無階段路徑';
     bootRoute(node, phase).then(function (route) {
       // No call path reaches the function (callbacks, function pointers): show it next to the module that
       // was loaded last before this line, with a dotted "輸出前最近載入" line that claims nothing about ownership.
+      if (!current()) { return null; }
+      if (route) { status = '找到階段路徑'; }
       var owner = item.module;
       if (!route && phase && cy.getElementById('phase:' + phase).nonempty() && (!owner || owner === node.id)) {
+        status = '查無階段路徑，僅能依階段推定';
         // A module the dispatch order does not place (no FV / no path): tie it to its phase.
         return { nodes: [{ id: 'phase:' + phase }, node], edges: [{ src: 'phase:' + phase, dst: node.id, kind: 'log_phase',
           confidence: 'guess', at: '', code: '' }] };
@@ -2191,11 +2228,13 @@
       if (route || !owner || owner === node.id) { return route; }
       return bootRoute({ id: owner }, phase).then(function (base) {
         if (!base) { return null; }
+        status = '查無階段路徑，僅能依最近載入模組推定';
         return { nodes: base.nodes.concat([node]), edges: base.edges.concat([{ src: owner, dst: node.id, kind: 'log_loaded',
           confidence: 'guess', at: '', code: '' }]) };
       });
     }).then(function (route) {
-      if (token !== logState.token || platform !== state.platform || !logOpen()) { return; }
+      if (!current()) { return; }
+      $('log-route').textContent = status;
       var ids = route ? route.nodes.map(function (n) { return n.id; }) : [node.id];
       cy.batch(function () {
         var neighbor = cy.collection();
@@ -2208,13 +2247,13 @@
           }
           neighbor = element;
         });
-        if (route) { route.edges.forEach(function (edge) { addEdge(edge); }); }
         if (!$('log-keep').checked) { dropLogNodes(ids); }
         cy.elements('.cf-log-trail').removeClass('cf-log-trail');
         cy.nodes('.cf-log-current').removeClass('cf-log-current').addClass('cf-log-seen');
         var trail = cy.collection(ids.map(function (id) { return cy.getElementById(id)[0]; }).filter(Boolean));
         trail.addClass('cf-log-trail');
-        trail.edgesWith(trail).addClass('cf-log-trail');
+        // Only the edges of this route light up, not every edge that happens to join two of its nodes.
+        if (route) { route.edges.forEach(function (edge) { addEdge(edge).addClass('cf-log-trail'); }); }
         cy.getElementById(node.id).addClass('cf-log-current');
       });
       applyFilters();
@@ -2227,6 +2266,11 @@
       state.keepPath = false;
       renderCrumbs();
       updateButtons();
+    }).catch(function () {
+      if (!current()) { return; }
+      clearLogMarks();
+      clearInspector();
+      $('log-route').innerHTML = '路徑查詢失敗 <button class="tb-btn tb-btn--sm" type="button" data-retry>重試</button>';
     });
   }
 
@@ -2251,21 +2295,38 @@
     $('log-close').addEventListener('click', function () { setLogOpen(false); $('btn-log').focus(); });
     $('log-paste').addEventListener('click', function () { showLogInput($('log-input-box').hidden); });
     $('log-cancel').addEventListener('click', function () { showLogInput(false); });
-    $('log-apply').addEventListener('click', function () { loadLogText($('log-input').value); });
+    $('log-apply').addEventListener('click', function () {
+      var request = beginLogLoad('');
+      if (request) { loadLogText($('log-input').value, request); }
+    });
     $('log-load').addEventListener('click', function () { $('log-file').click(); });
     $('log-file').addEventListener('change', function () {
       var file = this.files[0];
       this.value = '';
       if (!file) { return; }
-      if (file.size > LOG_MAX_BYTES) { toast('log 超過 256 MB，請先擷取需要的那一段。'); return; }
-      file.text().then(function (text) { $('log-input').value = ''; loadLogText(text); }).catch(showError);
+      var request = beginLogLoad(file.name);
+      if (!request) { return; }
+      $('log-stats').textContent = '正在讀取 ' + request.name;
+      if (file.size > LOG_MAX_BYTES) { $('log-stats').textContent = request.name + ' 超過 256 MB'; toast('log 超過 256 MB，請先擷取需要的那一段。'); return; }
+      file.text().then(function (text) {
+        if (!currentLoad(request)) { return; }
+        $('log-input').value = '';
+        loadLogText(text, request);
+      }).catch(function () {
+        if (currentLoad(request)) { $('log-stats').textContent = '讀取失敗：' + request.name; }
+      });
     });
     $('log-show-all').addEventListener('click', function () {
       $('log-only').checked = false;
       refreshLogRows();
       $('log-view').focus();
     });
-    $('log-only').addEventListener('change', function () { refreshLogRows(); scrollLogTo(logState.at); });
+    $('log-only').addEventListener('change', function () {
+      var showBootStart = !$('log-boot-empty').hidden;
+      refreshLogRows();
+      if (showBootStart) { gotoLogLine(logState.at); }
+      else { scrollLogTo(logState.at); }
+    });
     // Unticking 保留走過的路徑 tidies the canvas right away: only the current line's path stays (plus what
     // the user expanded or pinned), so the before/after can be compared on the same line.
     $('log-keep').addEventListener('change', function () {
@@ -2304,12 +2365,38 @@
     });
     $('log-q-prev').addEventListener('click', function () { stepLogSearch(-1); });
     $('log-q-next').addEventListener('click', function () { stepLogSearch(1); });
+    $('log-route').addEventListener('click', function (ev) {
+      if (ev.target.closest('[data-retry]')) { gotoLogLine(logState.at); }
+    });
+    function stepAssert(dir) {
+      var numbers = Array.from(logState.asserts);
+      if (!numbers.length) { return; }
+      if (dir < 0) { numbers.reverse(); }
+      gotoLogLine(numbers.find(function (n) { return dir * (n - logState.at) > 0; }) || numbers[0]);
+    }
+    $('log-assert-prev').addEventListener('click', function () { stepAssert(-1); });
+    $('log-assert-next').addEventListener('click', function () { stepAssert(1); });
     $('log-boot').addEventListener('change', function () {
-      var n = +$('log-boot').value;
-      if (!n) { return; }
-      // In 只看對到的行 the boot's first line may be hidden: go to the first shown line inside that boot.
-      var i = logState.visible.findIndex(function (v) { return v >= n; });
-      if (i >= 0) { gotoLogLine(logState.visible[i]); }
+      var boot = bootAt(+this.value);
+      if (!boot) { return; }
+      var n = logState.visible.find(function (v) { return v >= boot.start && v <= boot.end; });
+      if (n) { gotoLogLine(n); $('log-view').focus(); return; }
+      setLogPlay(false);
+      logToken++;
+      logState.at = boot.start;
+      clearLogMarks();
+      clearInspector();
+      $('log-view').hidden = $('log-nomatch').hidden = $('log-alt').hidden = true;
+      $('log-route').textContent = '';
+      $('log-boot-msg').textContent = '第 ' + boot.seq + ' 次開機沒有對到的行';
+      $('log-boot-empty').hidden = false;
+      updateLogButtons();
+      updateLogSearchCount();
+    });
+    $('log-boot-all').addEventListener('click', function () {
+      $('log-only').checked = false;
+      refreshLogRows();
+      gotoLogLine(logState.at);
       $('log-view').focus();
     });
     $('log-view').addEventListener('scroll', function () { requestAnimationFrame(renderLogRows); });
@@ -2443,6 +2530,32 @@
   function showError(err) { toast(err.message || String(err), 'danger'); }
 
   var platformLoad = 0;
+  function switchPlatform(name) {
+    if (state.platform === name) { return; }
+    var previous = state.platform;
+    state.platform = name;
+    state.indexed = false;
+    loadToken++;
+    logToken++;
+    setLogPlay(false);
+    logState = emptyLogState();
+    history = [];
+    redoHistory = [];
+    resetGraph();
+    updateButtons();
+    $('log-input').value = $('log-q').value = $('log-route').textContent = '';
+    $('log-view').scrollTop = 0;
+    $('log-rows').textContent = '';
+    $('log-input-box').hidden = $('log-find').hidden = $('log-alt').hidden = true;
+    $('log-empty').hidden = false;
+    $('log-stats').textContent = previous && name ? '已切換至 ' + name + '，請載入此平台的 log' : '';
+    showBoots([]);
+    refreshLogRows();
+    updateLogSearchCount();
+    search();
+    pref('cf.platform', name);
+  }
+
   function loadPlatforms(select) {
     var revision = ++platformLoad;
     return api('/api/platforms').then(function (r) {
@@ -2453,7 +2566,7 @@
       }).join('');
       var saved = select || (function () { try { return localStorage.getItem('cf.platform'); } catch (e) { return null; } })();
       if (saved && r.platforms.some(function (p) { return p.name === saved; })) { sel.value = saved; }
-      state.platform = sel.value;
+      switchPlatform(sel.value);
       showJob(r.job);
       var current = r.platforms.filter(function (p) { return p.name === state.platform; })[0];
       state.indexed = !!(current && current.indexed);
@@ -2476,8 +2589,8 @@
       if (!state.indexed) { return showView('', true); }
       var platform = state.platform;
       return api('/api/stats', { platform: platform }).then(function (r) {
-        if (platform === state.platform) { state.phaseStats = r.stats.phases || {}; }
-      }).catch(function () { /* older server: no sizes */ }).then(function () { return showView(state.phase, true); });
+        if (revision === platformLoad && platform === state.platform) { state.phaseStats = r.stats.phases || {}; }
+      }).catch(function () { /* older server: no sizes */ }).then(function () { if (revision === platformLoad) { return showView(state.phase, true); } });
     });
   }
 
@@ -2659,18 +2772,7 @@
     document.addEventListener('tb-theme-change', function () { cy.style(graphStyle()); buildLegend(); });
 
     $('platform').addEventListener('change', function () {
-      state.platform = this.value;
-      state.indexed = false;
-      logState.token++;
-      logState.loadToken++;
-      setLogPlay(false);
-      logState.stats = '';
-      logState.lines = []; logState.map = {}; logState.order = []; logState.visible = []; logState.at = -1;
-      $('log-view').hidden = true; $('log-empty').hidden = false; $('log-nomatch').hidden = true; $('log-alt').hidden = true; $('log-stats').textContent = ''; showBoots([]);
-      $('log-find').hidden = true; $('log-q').value = ''; logState.query = ''; logState.hits = []; logState.hitSet = new Set();
-      clearInspector();
-      search();
-      try { localStorage.setItem('cf.platform', state.platform); } catch (e) { /* ignore */ }
+      switchPlatform(this.value);
       loadPlatforms(state.platform).catch(showError);
     });
     // Re-indexing takes minutes on a real platform, so ask first (the button sits next to the platform picker).
