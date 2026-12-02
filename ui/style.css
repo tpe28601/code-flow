@@ -69,6 +69,12 @@ body.cf { margin: 0; height: 100vh; display: flex; flex-direction: column; backg
 .cf-toolbar .tb-seg__btn:disabled { color: var(--tb-muted); opacity: .8; cursor: not-allowed; }
 .cf-viewport-tools, .cf-selection-bar { position: absolute; z-index: 2; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 4px; border: 1px solid var(--tb-border); border-radius: var(--tb-radius); background: var(--tb-surface); }
 .cf-viewport-tools { left: 12px; bottom: 12px; }
+.cf-viewport-sep { width: 1px; align-self: stretch; margin: 2px 2px; background: var(--tb-border); }
+.cf-view-icon { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.cf-view-icon .cf-on-hide { fill: currentColor; stroke: none; opacity: .35; }
+#btn-full .cf-out, #btn-full[aria-pressed="true"] .cf-in { display: none; }
+#btn-full[aria-pressed="true"] .cf-out { display: inline; }
+#btn-max[aria-pressed="true"], #btn-full[aria-pressed="true"] { color: var(--tb-accent); border-color: var(--tb-accent); }
 .cf-selection-bar { top: 12px; left: 12px; font-size: var(--tb-fs-sm); }
 .cf-selection-bar span { padding-inline: 4px; }
 .cf-menu { position: relative; }
@@ -93,6 +99,10 @@ body.cf { margin: 0; height: 100vh; display: flex; flex-direction: column; backg
 .cf-results .cf-hit > button[data-i] { flex: 1; min-width: 0; }
 .cf-results .cf-hit-peek { flex: none; width: auto !important; padding: 0 8px !important; text-align: center !important; font-size: var(--tb-fs-xs); color: var(--tb-accent) !important; border-left: 1px solid var(--tb-border) !important; }
 .cf-results .cf-hit-act { float: right; margin-inline-start: 6px; font-size: var(--tb-fs-xs); color: var(--tb-muted); }
+.cf-results .cf-hit-file { display: block; }
+.cf-results .cf-hit-file-items { list-style: none; margin: 0 0 4px; padding: 0 0 0 12px; border-left: 2px solid var(--tb-border); }
+.cf-results .cf-hit-file-toggle::before { content: "▸"; display: inline-block; width: 1em; color: var(--tb-muted); }
+.cf-results .cf-hit-file-toggle[aria-expanded="true"]::before { content: "▾"; }
 .cf-results .cf-hit-group { margin: var(--tb-space-2) 0 2px; padding: 0 8px; font-size: var(--tb-fs-xs); font-weight: 600; color: var(--tb-muted); }
 .cf-relation-dir { width: 100%; margin: var(--tb-space-2) 0; }
 .cf-relation-dir .tb-seg__btn { flex: 1; white-space: nowrap; }
@@ -325,3 +335,7 @@ body.cf-chromeless .cf-main { overflow: hidden; }
 .cf-log-find input { flex: 1 1 8rem; min-width: 8rem; max-width: 32rem; }
 .cf-log-row mark { background: color-mix(in srgb, var(--tb-warning, #d9a400) 45%, transparent); color: inherit; border-radius: 2px; }
 .cf-log-row.cf-log-hit .cf-log-num { color: var(--tb-accent); font-weight: 600; }
+
+.cf-auto-boot { white-space: nowrap; font-size: var(--tb-fs-sm); }
+.cf-partial { margin-top: var(--tb-space-3); padding: var(--tb-space-2) var(--tb-space-3); border: 1px dashed var(--tb-border-strong); border-radius: var(--tb-radius-sm); }
+.cf-partial-chain { margin: var(--tb-space-1) 0 var(--tb-space-2); padding-left: 1.4em; font-size: var(--tb-fs-sm); }

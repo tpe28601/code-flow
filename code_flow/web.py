@@ -152,7 +152,7 @@ class Api:
         if method == "GET" and path == "/api/node":
             return 200, {"ok": True, "node": flow.get_node(q.get("node", ""))}
         if method == "GET" and path == "/api/search":
-            return 200, {"ok": True, "results": flow.search(q.get("q", ""))}
+            return 200, {"ok": True, "results": flow.search(q.get("q", "")), "files": flow.search_files(q.get("q", ""))}
         if method == "GET" and path == "/api/code":
             return 200, {"ok": True, **flow.read_code(q.get("node") or None, q.get("file") or None,
                                                       int(q["start"]) if q.get("start") else None,

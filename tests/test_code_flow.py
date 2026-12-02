@@ -1865,6 +1865,46 @@ class WebTests(Base):
         self.assertEqual((data["paths"], data["membership"]), ([], []))
         self.assertEqual(self.request("GET", f"{path}&phase=Unknown")[0], 400)
 
+    def test_boot_paths_without_route_show_where_the_chain_stops(self):
+        status, data = self.request("GET", "/api/boot-paths?platform=PlatformA&node=LevelTwo")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["paths"], [])
+        partial = data["partial"]
+        self.assertEqual(partial["nodes"][-1]["name"], "LevelTwo")
+        self.assertIn(partial["code"], ("no_caller", "guess_only", "no_flow_caller", "module_not_dispatched"))
+        self.assertTrue(partial["reason"])
+        self.assertEqual(len(partial["edges"]), partial["steps"])
+        status, data = self.request("GET", "/api/boot-paths?platform=PlatformA&node=SampleLibInner")
+        self.assertIsNone(data["partial"])
+
+    def test_boot_paths_follow_the_installer_of_a_located_protocol(self):
+        # Nothing calls the callback, but it gets a protocol that CpuDxe installs: route through the installer.
+        status, data = self.request("GET", "/api/boot-paths?platform=PlatformA&node=TimerLateCallback")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["via"], "locates")
+        route = data["paths"][0]
+        self.assertEqual(route["nodes"][-2]["name"], "gSampleIoProtocolGuid")
+        self.assertEqual([edge["kind"] for edge in route["edges"]][-2:], ["installs", "locates"])
+        last = route["edges"][-1]
+        self.assertEqual((last["src"], last["dst"]), (route["nodes"][-1]["id"], route["nodes"][-2]["id"]))
+        status, data = self.request("GET", "/api/boot-paths?platform=PlatformA&node=SampleLibInner&phase=DXE")
+        self.assertEqual(data["via"], "")
+
+    def test_search_lists_source_files_with_their_functions(self):
+        status, data = self.request("GET", "/api/search?platform=PlatformA&q=CpuMemory")
+        self.assertEqual(status, 200)
+        files = data["files"]
+        self.assertEqual([f["file"].rsplit("/", 1)[-1] for f in files], ["CpuMemory.c"])
+        names = [item["name"] for item in files[0]["items"]]
+        self.assertIn("IdleCpu", names)
+        self.assertEqual(files[0]["count"], len(names))
+        self.assertEqual(files[0]["module"], "CpuDxe")
+        # A path part only matches with a slash; a name part matches the file name alone.
+        status, data = self.request("GET", "/api/search?platform=PlatformA&q=PlatformA/CpuDxe/")
+        self.assertIn("CpuMemory.c", [f["file"].rsplit("/", 1)[-1] for f in data["files"]])
+        status, data = self.request("GET", "/api/search?platform=PlatformA&q=PlatformA")
+        self.assertEqual(data["files"], [])
+
     def test_primary_boot_order_skips_system_management_mode(self):
         base = "/api/relations?platform=PlatformA&node=phase:"
         for phase, direction, expected in [("DXE", "out", ["BDS"]), ("BDS", "in", ["DXE"]), ("SMM", "out", [])]:
@@ -1877,7 +1917,8 @@ class WebTests(Base):
         base = "/api/boot-paths?platform=PlatformA&node=phase:SMM"
         status, data = self.request("GET", base)
         self.assertEqual(status, 200)
-        self.assertEqual(data["paths"], [])
+        # Without a phase every phase is searched, SMM included (0.5.1).
+        self.assertEqual([route["phase"] for route in data["paths"]], ["SMM"])
         status, data = self.request("GET", f"{base}&phase=SMM")
         self.assertEqual(status, 200)
         self.assertEqual(data["paths"][0]["phase"], "SMM")

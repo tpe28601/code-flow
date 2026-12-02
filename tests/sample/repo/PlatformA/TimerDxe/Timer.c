@@ -35,3 +35,15 @@ TimerDriverInitialize (
   Status = gBS->InstallProtocolInterface (&Handle, &gEfiTimerArchProtocolGuid, EFI_NATIVE_INTERFACE, &mTimer);
   return Status;
 }
+
+VOID
+EFIAPI
+TimerLateCallback (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  SAMPLE_IO_PROTOCOL  *Io;
+
+  gBS->LocateProtocol (&gSampleIoProtocolGuid, NULL, (VOID **)&Io);
+}

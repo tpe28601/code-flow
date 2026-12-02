@@ -89,9 +89,11 @@
         <div class="cf-tool-group" role="group" aria-label="編輯">
         <button id="btn-back" class="tb-btn tb-btn--sm" type="button" title="復原（Ctrl+Z）" disabled><i data-tb-icon="history"></i>復原</button>
         <button id="btn-forward" class="tb-btn tb-btn--sm" type="button" title="重做（Ctrl+Shift+Z 或 Ctrl+Y）" disabled>重做</button>
+        <button id="btn-clear" class="tb-btn tb-btn--sm" type="button" title="清空畫布（會先確認，可以復原）" disabled><i data-tb-icon="trash-2"></i>清空</button>
         </div>
         <span class="tb-spacer"></span>
         <div class="cf-tool-group" role="group" aria-label="檢視">
+        <label class="cf-inline cf-auto-boot" title="勾選後，點一下節點就直接畫出它從開機階段一路過來的路徑"><input id="auto-boot" type="checkbox">一鍵追到開機</label>
         <div id="pointer-pick" class="tb-seg" role="group" aria-label="滑鼠模式">
           <button class="tb-seg__btn" type="button" data-pointer="pan" aria-pressed="true" title="拖曳空白處移動畫面">拖曳</button>
           <button class="tb-seg__btn" type="button" data-pointer="select" aria-pressed="false" title="拖曳空白處框選節點">框選</button>
@@ -112,14 +114,11 @@
             </label>
             <button id="btn-collapse-all" class="tb-btn tb-btn--sm" type="button" data-requires-index disabled>全部收合</button>
             <button id="btn-unhide" class="tb-btn tb-btn--sm" type="button" disabled>顯示隱藏節點</button>
-            <button id="btn-clear" class="tb-btn tb-btn--sm" type="button" title="清空畫布（可復原）" disabled>清空畫布</button>
             <button id="btn-png" class="tb-btn tb-btn--sm" type="button" aria-describedby="index-required" data-requires-index disabled>匯出 PNG</button>
             <button id="btn-link" class="tb-btn tb-btn--sm" type="button" title="網址會帶目前的平台、展開的節點和選取，可以貼給同事" data-requires-index disabled>複製畫面連結</button>
             <button id="btn-json" class="tb-btn tb-btn--sm" type="button" aria-describedby="index-required" data-requires-index disabled>匯出 JSON</button>
             <button id="btn-import" class="tb-btn tb-btn--sm" type="button" data-requires-index disabled>匯入 JSON</button>
             <input id="file-json" type="file" accept=".json,application/json" hidden>
-            <button id="btn-max" class="tb-btn tb-btn--sm" type="button" aria-pressed="false"><span>全視窗</span></button>
-            <button id="btn-full" class="tb-btn tb-btn--sm" type="button" aria-pressed="false"><span>全螢幕</span></button>
           </div>
         </details>
         </div>
@@ -144,11 +143,14 @@
           <button id="btn-center" class="tb-btn tb-btn--sm" type="button" disabled>定位</button>
           <button id="btn-fit" class="tb-btn tb-btn--sm" type="button" title="把畫布上所有節點縮放到畫面內（F）" data-requires-index disabled>縮放至全圖</button>
           <button id="btn-relayout" class="tb-btn tb-btn--sm" type="button" data-requires-index disabled>重排</button>
+          <span class="cf-viewport-sep" aria-hidden="true"></span>
+          <button id="btn-max" class="tb-btn tb-btn--sm tb-btn--icon" type="button" aria-pressed="false" aria-label="全視窗" title="全視窗：收起頁首，畫布佔滿視窗（M）"><svg class="cf-view-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 8h18"/><path class="cf-on-hide" d="M9 12h6v4H9z"/></svg></button>
+          <button id="btn-full" class="tb-btn tb-btn--sm tb-btn--icon" type="button" aria-pressed="false" aria-label="全螢幕" title="全螢幕（Shift+F）"><svg class="cf-view-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path class="cf-in" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><path class="cf-out" d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>
         </div>
         <details class="cf-legend-pop" id="legend-pop">
           <summary class="tb-btn tb-btn--sm" title="節點顏色與連線樣式">? 圖例</summary>
           <div class="cf-legend-box"><div class="cf-legend" id="legend"></div>
-            <p id="graph-keys" class="cf-keys tb-small tb-muted">方向鍵選取節點，Enter 展開，Backspace 收合，空白鍵開關細節，/ 搜尋，F 縮放至全圖，Ctrl+Z 復原，Ctrl+Shift+Z 或 Ctrl+Y 重做。</p></div>
+            <p id="graph-keys" class="cf-keys tb-small tb-muted">方向鍵選取節點，Enter 展開，Backspace 收合，空白鍵開關細節，/ 搜尋，F 縮放至全圖，C 以選取的節點為中心重排，M 全視窗，Shift+F 全螢幕，Ctrl+Z 復原，Ctrl+Shift+Z 或 Ctrl+Y 重做。</p></div>
         </details>
         <aside class="cf-detail" id="detail" aria-label="節點或連線細節" data-dock="right" hidden>
           <div class="cf-detail-resizer" id="detail-resize" role="separator" tabindex="0" aria-orientation="vertical"
@@ -239,6 +241,17 @@
       <div class="tb-row tb-row--end">
         <button class="tb-btn" value="cancel" type="submit" autofocus>取消</button>
         <button class="tb-btn tb-btn--primary" value="ok" type="submit">重建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-clear" class="tb-dialog">
+    <form method="dialog" class="cf-form">
+      <h3>清空畫布？</h3>
+      <p id="clear-msg" class="tb-muted"></p>
+      <div class="tb-row tb-row--end">
+        <button class="tb-btn" value="cancel" type="submit" autofocus>取消</button>
+        <button class="tb-btn tb-btn--danger" value="ok" type="submit">清空</button>
       </div>
     </form>
   </dialog>

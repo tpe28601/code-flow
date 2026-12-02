@@ -359,6 +359,80 @@
     run.run();
   }
 
+  // Lay the visible graph out around one node: callers / users above it (tree) or on inner rings (graph),
+  // what it calls below, one rank per step. Nodes not connected to it go to the right of the block.
+  function centerLayout(center) {
+    if (!center || center.empty()) { return; }
+    var shown = visibleGraph().not('edge[kind = "wrap"]'), edges = shown.edges();
+    var level = new Map([[center.id(), 0]]), queue = [center];
+    while (queue.length) {
+      var n = queue.shift(), l = level.get(n.id());
+      n.outgoers('edge').intersection(edges).targets().forEach(function (t) {
+        if (!level.has(t.id())) { level.set(t.id(), l + 1); queue.push(t); }
+      });
+      n.incomers('edge').intersection(edges).sources().forEach(function (s) {
+        if (!level.has(s.id())) { level.set(s.id(), l - 1); queue.push(s); }
+      });
+    }
+    var movable = shown.nodes().filter(function (node) { return !node.locked(); });
+    var origin = center.position(), x0 = origin.x, y0 = origin.y;
+    if (state.mode === 'graph') {
+      var far = 0;
+      level.forEach(function (v) { far = Math.max(far, Math.abs(v)); });
+      movable.layout({ name: 'concentric', animate: false, fit: false, minNodeSpacing: 28, startAngle: -Math.PI / 2,
+        concentric: function (node) { return level.has(node.id()) ? far + 1 - Math.abs(level.get(node.id())) : 0; },
+        levelWidth: function () { return 1; } }).run();
+      var moved = center.position();
+      movable.positions(function (node) { var p = node.position(); return { x: p.x - moved.x + x0, y: p.y - moved.y + y0 }; });
+    } else {
+      var stepX = 184, stepY = 104, perRow = 6, ranks = new Map(), x = {}, right = x0;
+      movable.forEach(function (node) {
+        if (!level.has(node.id())) { return; }
+        var l = level.get(node.id());
+        if (!ranks.has(l)) { ranks.set(l, []); }
+        ranks.get(l).push(node);
+      });
+      // Rows nearest the center first, so each row can follow the order of the row it hangs from.
+      var order = Array.from(ranks.keys()).sort(function (a, b) { return Math.abs(a) - Math.abs(b) || a - b; });
+      var top = new Map([[0, 0]]), bottom = new Map([[0, 0]]);
+      cy.batch(function () {
+        order.forEach(function (l) {
+          var row = ranks.get(l);
+          var key = function (node) {
+            if (node.same(center)) { return x0; }
+            var near = node.neighborhood('node').filter(function (m) { return x[m.id()] != null && level.get(m.id()) !== l; });
+            return near.length ? near.reduce(function (sum, m) { return sum + x[m.id()]; }, 0) / near.length : x0 + 1e6;
+          };
+          row.sort(function (a, b) { return key(a) - key(b) || String(a.data('name')).localeCompare(String(b.data('name'))); });
+          if (l === 0) {
+            // Keep the center node in the middle of its own row.
+            row = row.filter(function (node) { return !node.same(center); });
+            row.splice(Math.floor(row.length / 2), 0, center);
+          }
+          var lines = Math.ceil(row.length / perRow), dir = l < 0 ? -1 : 1;
+          var start = l === 0 ? 0 : (dir < 0 ? top.get(l + 1) : bottom.get(l - 1)) + dir;
+          for (var i = 0; i < row.length; i++) {
+            var line = Math.floor(i / perRow), inLine = Math.min(perRow, row.length - line * perRow), col = i % perRow;
+            var px = x0 + (col - (inLine - 1) / 2) * stepX;
+            var lineIndex = l === 0 ? line : start + dir * line;
+            row[i].position({ x: px, y: y0 + lineIndex * stepY });
+            x[row[i].id()] = px;
+            right = Math.max(right, px);
+          }
+          var last = l === 0 ? lines - 1 : start + dir * (lines - 1);
+          if (l <= 0) { top.set(l, l === 0 ? 0 : last); }
+          if (l >= 0) { bottom.set(l, last); }
+        });
+        // Not connected to the center: a grid to the right.
+        var rest = movable.filter(function (node) { return !level.has(node.id()); });
+        rest.forEach(function (node, i) {
+          node.position({ x: right + stepX * (1.5 + Math.floor(i / 8)), y: y0 + (i % 8) * stepY });
+        });
+      });
+    }
+    cy.animate({ center: { eles: center } }, { duration: 260, easing: 'ease-out-quad' });
+  }
+
   function placeNear(anchor, ids, direction) {
     if (!ids.length) { return; }
     var fresh = cy.collection(ids.map(function (id) { return cy.getElementById(id)[0]; }));
@@ -1075,6 +1149,7 @@
         ' aria-pressed="' + (opened === 'both') + '" title="上游和下游各一層"' + (loading ? ' disabled' : ''));
     }
     if (onCanvas) {
+      actions += detailButton('center-layout', '以此為中心重排', ' title="以這個節點為中心重新排列：呼叫它的在上，它呼叫的在下（C）"');
       more += detailButton('pin', element.locked() ? '解除固定' : '固定位置') + detailButton('hide', '隱藏') +
         detailButton('keep-only', '只保留此節點', cy.elements().length === 1 ? ' disabled' : '');
     }
@@ -1409,13 +1484,30 @@
     return html + '</details>';
   }
 
+  // Where the chain stops when no route reaches a dispatched module: the longest chain found and why.
+  function partialMarkup(partial) {
+    var root = partial.root;
+    var html = '<div class="cf-partial"><h3 class="cf-section__title">追到這裡就斷了</h3><p class="tb-small">' +
+      (partial.steps ? '往上追了 ' + partial.steps + ' 段，最遠到 <strong>' + esc(root.name) + '</strong>。' :
+        '<strong>' + esc(root.name) + '</strong> 本身就沒有上游。') + esc(partial.reason) + '</p>';
+    if (partial.steps) {
+      html += '<ol class="cf-partial-chain">' + partial.nodes.map(function (node) {
+        return '<li><span class="cf-kind cf-k-' + esc(node.kind) + '">' + esc(KIND_LABEL[node.kind] || node.kind) + '</span> ' + esc(node.name) + '</li>';
+      }).join('') + '</ol>';
+    }
+    html += '<div class="cf-relation-tools">' + (partial.steps ? detailButton('add-path', '畫到斷點', ' data-route="partial"') : '') +
+      detailButton('partial-upstream', '展開 ' + esc(root.name) + ' 的上游', ' title="把斷點節點加入畫布並展開呼叫、使用它的節點"') +
+      (partial.code === 'guess_only' ? detailButton('paths-guess', '包含推測再查') : '') + '</div></div>';
+    return html;
+  }
+
   function renderBootPaths() {
     var query = pathPanel;
     var phases = [''].concat(PHASES);
     var html = '<div class="cf-relation-tools cf-path-controls"><label>階段<select id="path-phase" class="tb-select tb-select--sm">' +
       phases.map(function (phase) {
         return '<option value="' + phase + '"' + (phase === query.phase ? ' selected' : '') + '>' +
-          (phase === 'SMM' ? 'SMM（管理模式）' : phase || '全部開機階段') + '</option>';
+          (phase === 'SMM' ? 'SMM（管理模式）' : phase || '全部階段（含 SMM）') + '</option>';
       }).join('') + '</select></label><label><input id="path-guess" type="checkbox"' + (query.guess ? ' checked' : '') +
       '>包含推測</label>' + detailButton('search-paths', '查詢') + '</div>';
     if (query.busy) { html += '<p class="tb-muted" role="status">追查開機階段中…</p>'; }
@@ -1423,10 +1515,15 @@
     else {
       var result = query.result;
       if (result.paths.length) {
-        html += '<h3 class="cf-section__title">索引路徑</h3>' + result.paths.map(function (route, i) {
+        html += '<h3 class="cf-section__title">索引路徑</h3>' + (result.via === 'locates' ? '<p class="tb-small cf-conf-help cf-conf-guess">' +
+          '沒有找到呼叫它的地方，改從它取得的 Protocol／PPI 是誰安裝的往上追（要先安裝，它才拿得到），所以是推定的開機路徑。</p>' : '') +
+          result.paths.map(function (route, i) {
           return routeMarkup(route, i, false);
         }).join('');
-      } else { html += '<p class="tb-muted">沒有找到從指定階段到此節點的索引路徑。</p>'; }
+      } else {
+        html += '<p class="tb-muted">沒有找到從指定階段到此節點的索引路徑。</p>';
+        if (result.partial) { html += partialMarkup(result.partial); }
+      }
       if (result.truncated) { html += '<p class="tb-muted">已達搜尋上限，可能還有其他路徑。</p>'; }
       if (result.membership.length) {
         html += '<h3 class="cf-section__title">模組歸屬</h3><p class="tb-small tb-muted">這裡顯示該節點所屬模組的派送階段。</p>' +
@@ -1438,9 +1535,15 @@
 
   function addBootRoute(index, membership) {
     var result = pathPanel && pathPanel.result;
-    var route = result && (membership ? result.membership : result.paths)[index];
+    var route = result && (index === 'partial' ? result.partial : (membership ? result.membership : result.paths)[index]);
     if (!route || !route.edges.length) { return; }
     remember();
+    drawRoute(route);
+  }
+
+  // Draw a route (phase → … → node, or a chain that stops early) onto the canvas, each new node next to the
+  // one after it, and mark it as the current path.
+  function drawRoute(route) {
     var neighbor = cy.collection();
     route.nodes.slice().reverse().forEach(function (node) {
       var fresh = cy.getElementById(node.id).empty(), element = addNode(node).removeClass('cf-hidden-node');
@@ -1456,6 +1559,42 @@
     renderCrumbs();
     refreshInspectorActions();
     updateButtons();
+  }
+
+  // 一鍵追到開機: clicking a node draws its shortest route from a boot phase right away. With no exact
+  // route it tries guessed edges, then draws the chain up to where it stops and says why.
+  var autoBootToken = 0;
+  function autoBootRoute(node) {
+    var kind = node.data('kind');
+    if (kind === 'phase' || kind === 'fv' || kind === 'more' || kind === 'mark') { return; }
+    var token = ++autoBootToken, platform = state.platform, epoch = graphEpoch, id = node.id();
+    function current() { return token === autoBootToken && platform === state.platform && epoch === graphEpoch; }
+    function shortest(result) {
+      return (result.paths || []).slice().sort(function (a, b) { return a.edges.length - b.edges.length; })[0];
+    }
+    api('/api/boot-paths', { platform: platform, node: id, phase: '' }).then(function (result) {
+      if (!current()) { return null; }
+      var route = shortest(result);
+      if (route) { return { route: route, note: result.via === 'locates' ? '（經它取得的 Protocol 推定）' : '' }; }
+      return api('/api/boot-paths', { platform: platform, node: id, phase: '', guess: 1 }).then(function (guessed) {
+        var other = shortest(guessed);
+        if (other) { return { route: other, note: '（含推測的連線）' }; }
+        return { partial: result.partial, truncated: result.truncated };
+      });
+    }).then(function (found) {
+      if (!found || !current()) { return; }
+      var name = node.data('name');
+      if (found.route) {
+        if (found.route.edges.length) { remember(); drawRoute(found.route); }
+        toast(name + '：從 ' + found.route.phase + ' 走 ' + found.route.edges.length + ' 段到這裡' + found.note);
+      } else if (found.partial && found.partial.edges.length) {
+        remember();
+        drawRoute(found.partial);
+        toast(name + '：追到 ' + found.partial.root.name + ' 就斷了。' + found.partial.reason, 'warn');
+      } else {
+        toast(name + '：' + (found.partial ? found.partial.reason : found.truncated ? '已達搜尋上限，沒有找到路徑。' : '沒有找到開機路徑。'), 'warn');
+      }
+    }).catch(showError);
   }
 
   function inspectEdge(edge) {
@@ -1639,13 +1778,31 @@
             esc(n.name) + '">預覽</button></li>';
         }
         var html = nodes.map(row).join('');
+        // Source files whose name matches: one collapsed group each, listing the functions and tables in it.
+        (r.files || []).forEach(function (f, k) {
+          var start = r.results.length;
+          r.results.push.apply(r.results, f.items);
+          var base = f.file.split('/').pop(), id = 'hit-file-' + k;
+          html += '<li class="cf-hit-file"><button type="button" class="cf-hit-file-toggle" aria-expanded="false" aria-controls="' + id +
+            '" title="' + esc(f.file) + '"><span class="cf-kind cf-k-file">檔案</span> ' + esc(base) + '<span class="cf-hit-act">' +
+            f.count + ' 個</span><span class="cf-sub">' + esc([f.phase, f.module].filter(Boolean).join(' › ') || f.file) +
+            '</span></button><ul id="' + id + '" class="cf-hit-file-items" hidden>' +
+            f.items.map(function (_, j) { return row(start + j); }).join('') +
+            (f.count > f.items.length ? '<li class="tb-muted cf-sub">只列前 ' + f.items.length + ' 個</li>' : '') + '</ul></li>';
+        });
+        if (r.files && r.files.length >= 8) { html += '<li class="tb-muted cf-sub">符合的檔案只列前 8 個，打完整檔名或加上路徑可以縮小範圍。</li>'; }
         if (strings.length) {
           html += '<li class="cf-hit-group">Debug 字串命中（' + strings.length + '）</li>' + strings.map(row).join('');
         }
         $('results').innerHTML = html || '<li class="tb-muted">找不到</li>';
         $('results').onclick = function (ev) {
           var peek = ev.target.closest('button[data-peek]'), button = ev.target.closest('button[data-i]');
-          if (peek) {
+          var toggle = ev.target.closest('.cf-hit-file-toggle');
+          if (toggle) {
+            var open = toggle.getAttribute('aria-expanded') !== 'true';
+            toggle.setAttribute('aria-expanded', String(open));
+            $(toggle.getAttribute('aria-controls')).hidden = !open;
+          } else if (peek) {
             var seenHit = r.results[+peek.dataset.peek];
             select(seenHit.id, seenHit, { open: true });
             $('detail-heading').focus();
@@ -1672,8 +1829,12 @@
     state.preview = null;
     select(hit.id);
     updateButtons();
-    if (drawn) { revealNodes(element); return Promise.resolve(); }
-    return linkToCanvas(hit.id);
+    if (drawn) { revealNodes(element); }
+    var linked = drawn ? Promise.resolve() : linkToCanvas(hit.id);
+    if ($('auto-boot').checked) {
+      linked = linked.then(function () { var added = cy.getElementById(hit.id); if (added.nonempty()) { autoBootRoute(added); } });
+    }
+    return linked;
   }
 
   function linkToCanvas(id) {
@@ -2978,10 +3139,26 @@
     }).observe(graph);
   }
 
+  function toggleFullscreen() {
+    if ($('btn-full').disabled) { return; }
+    if (document.fullscreenElement) { document.exitFullscreen(); }
+    else if (document.documentElement.requestFullscreen) { document.documentElement.requestFullscreen().catch(showError); }
+  }
+
+  // Clearing is one click from the toolbar, so it asks first (it can still be undone).
+  function confirmClear() {
+    var count = cy.nodes().length;
+    if (!count) { return; }
+    $('clear-msg').textContent = '會移除畫布上的 ' + count + ' 個節點。清空後可以按「復原」（Ctrl+Z）找回來。';
+    $('dlg-clear').returnValue = '';
+    $('dlg-clear').showModal();
+  }
+
   function setMax(on) {
     document.body.classList.toggle('cf-max', on);
     $('btn-max').setAttribute('aria-pressed', on ? 'true' : 'false');
-    $('btn-max').querySelector('span').textContent = on ? '離開全視窗' : '全視窗';
+    $('btn-max').setAttribute('aria-label', on ? '離開全視窗' : '全視窗');
+    $('btn-max').title = on ? '離開全視窗（M 或 Esc）' : '全視窗：收起頁首，畫布佔滿視窗（M）';
     applyDocks(true);
   }
 
@@ -3150,7 +3327,16 @@
     cy.on('tap', 'node', function (ev) {
       var kind = ev.target.data('kind');
       if (kind === 'more' || kind === 'mark') { onTap(ev.target); }
-      else if (state.indexed && ev.target.id() !== state.selected) { select(ev.target.id()); }
+      else if (state.indexed && ev.target.id() !== state.selected) {
+        select(ev.target.id());
+        if ($('auto-boot').checked) { autoBootRoute(ev.target); }
+      }
+    });
+    $('auto-boot').checked = pref('cf.autoBoot') === '1';
+    $('auto-boot').addEventListener('change', function () {
+      pref('cf.autoBoot', this.checked ? '1' : '0');
+      var picked = state.selected && cy.getElementById(state.selected);
+      if (this.checked && picked && picked.nonempty()) { autoBootRoute(picked); }
     });
     cy.on('dbltap', 'node', function (ev) {
       var kind = ev.target.data('kind');
@@ -3224,10 +3410,7 @@
     $('btn-unpin-selection').addEventListener('click', function () { setPinned(selectedNodes(), false); });
     $('btn-hide-selection').addEventListener('click', function () { hideNodes(selectedNodes()); });
     $('btn-max').addEventListener('click', function () { setMax(!document.body.classList.contains('cf-max')); });
-    $('btn-full').addEventListener('click', function () {
-      if (document.fullscreenElement) { document.exitFullscreen(); }
-      else if (document.documentElement.requestFullscreen) { document.documentElement.requestFullscreen().catch(showError); }
-    });
+    $('btn-full').addEventListener('click', toggleFullscreen);
     if (!document.fullscreenEnabled) {
       $('btn-full').disabled = true;
       $('btn-full').title = '這個畫面不允許全螢幕（嵌在 Hub 裡時要 Hub 開放）；可以先用全視窗';
@@ -3235,7 +3418,8 @@
     document.addEventListener('fullscreenchange', function () {
       var on = !!document.fullscreenElement;
       $('btn-full').setAttribute('aria-pressed', on ? 'true' : 'false');
-      $('btn-full').querySelector('span').textContent = on ? '離開全螢幕' : '全螢幕';
+      $('btn-full').setAttribute('aria-label', on ? '離開全螢幕' : '全螢幕');
+      $('btn-full').title = on ? '離開全螢幕（Shift+F 或 Esc）' : '全螢幕（Shift+F）';
       applyDocks(true);
     });
     document.addEventListener('keydown', function (ev) {
@@ -3254,8 +3438,15 @@
           setSearchOpen(true);
           $('q').focus();
           $('q').select();
-        } else if (ev.key === 'f' || ev.key === 'F') {
+        } else if (ev.key === 'F') {
+          toggleFullscreen();
+        } else if (ev.key === 'f') {
           fitGraph();
+        } else if ((ev.key === 'c' || ev.key === 'C') && picked && picked.nonempty()) {
+          remember();
+          centerLayout(picked);
+        } else if (ev.key === 'm' || ev.key === 'M') {
+          setMax(!document.body.classList.contains('cf-max'));
         } else if (ev.key === ' ' && state.selected) {
           var show = $('detail').hidden;
           setInspectorOpen(show, show);
@@ -3291,7 +3482,11 @@
     watchGraphSize();
     $('btn-fit').addEventListener('click', fitGraph);
     $('btn-relayout').addEventListener('click', function () { remember(); layout(); });
-    $('btn-clear').addEventListener('click', function () { clearCanvas(); });
+    $('btn-clear').addEventListener('click', confirmClear);
+    $('dlg-clear').addEventListener('close', function () {
+      if ($('dlg-clear').returnValue === 'ok') { clearCanvas(); $('graph').focus(); }
+      else { $('btn-clear').focus(); }
+    });
     $('btn-center').addEventListener('click', function () { centerNode(cy.getElementById(state.selected)); });
     [['btn-zoom-out', 0.8], ['btn-zoom-in', 1.25]].forEach(function (item) {
       $(item[0]).addEventListener('click', function () {
@@ -3341,6 +3536,7 @@
         case 'pin': setPinned(node, !node.locked()); break;
         case 'hide': hideNodes(node); break;
         case 'keep-only': clearCanvas(node); break;
+        case 'center-layout': remember(); centerLayout(node); break;
         case 'add':
           previewOnCanvas(detailNode, false).select();
           state.preview = null;
@@ -3369,7 +3565,18 @@
         case 'relations': showInspectorTab('relations'); break;
         case 'paths': showInspectorTab('paths'); break;
         case 'search-paths': loadBootPaths($('path-phase').value, $('path-guess').checked); break;
-        case 'add-path': addBootRoute(+target.dataset.route, target.dataset.membership === 'true'); break;
+        case 'add-path':
+          addBootRoute(target.dataset.route === 'partial' ? 'partial' : +target.dataset.route, target.dataset.membership === 'true');
+          break;
+        case 'paths-guess': loadBootPaths($('path-phase').value, true); break;
+        case 'partial-upstream':
+          var stop = pathPanel && pathPanel.result && pathPanel.result.partial;
+          if (!stop) { break; }
+          remember();
+          if (stop.edges.length) { drawRoute(stop); } else { addNode(stop.root).removeClass('cf-hidden-node'); }
+          select(stop.root.id);
+          addAllRelations(['in'], 'in', false);
+          break;
         case 'copy':
           if (navigator.clipboard) { navigator.clipboard.writeText(id).then(function () { toast('已複製'); }).catch(showError); }
           break;

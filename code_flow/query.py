@@ -270,8 +270,9 @@ class Flow:
         if phase and phase not in PHASES:
             raise ToolError("INVALID_ARGUMENTS", "找不到指定的開機階段。")
         start = self.lookup(ref)
-        goals = [phase] if phase else BOOT_PHASES
-        result = {"node": self.brief(start), "paths": [], "membership": [], "truncated": False}
+        # No phase given: every phase, SMM included (SMM drivers are dispatched too; 0.5.1).
+        goals = [phase] if phase else list(PHASES)
+        result = {"node": self.brief(start), "paths": [], "membership": [], "truncated": False, "partial": None, "via": ""}
         if start["kind"] == "phase":
             if start["name"] in goals:
                 result["paths"].append({"phase": start["name"], "nodes": [self.brief(start)], "edges": []})
@@ -289,42 +290,106 @@ class Flow:
                 result["membership"].append(self._boot_route(pos, [owner, start_id], [
                     {"src": owner, "dst": start_id, "kind": "contains", "confidence": "exact"}]))
 
+        found, onward, depth_of, dead_ends, truncated = self._route_search(
+            start_id, dispatched, available, include_guess, via_locates=False)
+        if not found:
+            # Nothing calls it (a callback registered through a variable, …), but what it gets with
+            # LocateProtocol / LocatePpi must have been installed first: follow the installers instead (0.5.1).
+            alt = self._route_search(start_id, dispatched, available, include_guess, via_locates=True)
+            if alt[0]:
+                found, onward, depth_of, dead_ends, truncated = alt
+                result["via"] = "locates"
+        result["truncated"] = truncated
+        result["paths"] = [found[p] for p in goals if p in found]
+        if len(found) == len(available):
+            result["truncated"] = False
+        if not result["paths"] and dead_ends:
+            result["partial"] = self._dead_end(start_id, dead_ends, depth_of, onward, include_guess)
+        return result
+
+    def _chain(self, first, onward):
+        """Walk `onward` from `first` back to the start node: the node ids and the edges between them."""
+        ids, edges = [first], []
+        while onward[ids[-1]] is not None:
+            dst, row, flipped = onward[ids[-1]]
+            if flipped:
+                # A `locates` edge points from the node to the protocol; the route uses it the other way.
+                edge = self.edge_dict(row, self.get_row(row["dst"]))
+                edge.pop("node")
+                edges.append({"src": row["src"], "dst": row["dst"], **edge})
+            else:
+                edge = self.edge_dict(row, self.get_row(dst))
+                edge.pop("node")
+                edges.append({"src": row["src"], "dst": dst, **edge})
+            ids.append(dst)
+        return ids, edges
+
+    def _route_search(self, start_id, dispatched, available, include_guess, via_locates):
         queue, onward, found = deque([(start_id, 0)]), {start_id: None}, {}
+        depth_of, dead_ends, truncated = {start_id: 0}, [], False
         marks = ",".join("?" * len(BOOT_ROUTE_KINDS))
         confidence_filter = "" if include_guess else " AND confidence != 'guess'"
-        incoming = (f"SELECT * FROM edges WHERE dst=? AND kind IN ({marks})" + confidence_filter +
-                    " ORDER BY CASE confidence WHEN 'exact' THEN 0 WHEN 'rule' THEN 1 ELSE 2 END, kind, line, rowid")
+        order = " ORDER BY CASE confidence WHEN 'exact' THEN 0 WHEN 'rule' THEN 1 ELSE 2 END, kind, line, rowid"
+        incoming = f"SELECT * FROM edges WHERE dst=? AND kind IN ({marks})" + confidence_filter + order
+        located = "SELECT * FROM edges WHERE src=? AND kind='locates'" + confidence_filter + order
         max_depth, node_budget = 12, 4000
         while queue and len(found) < len(available):
             nid, depth = queue.popleft()
             for hit_phase, pos in dispatched.get(nid, {}).items():
                 if hit_phase not in found:
-                    ids, edges = [nid], []
-                    while onward[ids[-1]] is not None:
-                        dst, row = onward[ids[-1]]
-                        edge = self.edge_dict(row, self.get_row(dst))
-                        edge.pop("node")
-                        edges.append({"src": row["src"], "dst": dst, **edge})
-                        ids.append(dst)
+                    ids, edges = self._chain(nid, onward)
                     found[hit_phase] = self._boot_route(pos, ids, edges)
             if len(found) == len(available):
                 break
             if depth >= max_depth or len(onward) >= node_budget:
-                result["truncated"] = True
+                truncated = True
                 continue
-            for edge in self.conn.execute(incoming, (nid, *BOOT_ROUTE_KINDS)):
-                other = edge["src"]
+            parents = 0
+            steps = [(edge, edge["src"], False) for edge in self.conn.execute(incoming, (nid, *BOOT_ROUTE_KINDS))]
+            if via_locates:
+                steps += [(edge, edge["dst"], True) for edge in self.conn.execute(located, (nid,))]
+            for edge, other, flipped in steps:
+                parents += 1
                 if other in onward:
                     continue
                 if len(onward) >= node_budget:
-                    result["truncated"] = True
+                    truncated = True
                     break
-                onward[other] = (nid, edge)
+                onward[other] = (nid, edge, flipped)
+                depth_of[other] = depth + 1
                 queue.append((other, depth + 1))
-        result["paths"] = [found[p] for p in goals if p in found]
-        if len(found) == len(available):
-            result["truncated"] = False
-        return result
+            if not parents:
+                dead_ends.append(nid)
+        return found, onward, depth_of, dead_ends, truncated
+
+    def _dead_end(self, start_id, dead_ends, depth_of, onward, include_guess):
+        """No route reached a dispatched module: show the longest chain found and why it stops there."""
+        def rank(nid):
+            row = self.get_row(nid)
+            return (depth_of[nid], row and row["kind"] == "function")
+        root = max(dead_ends, key=rank)
+        ids, edges = self._chain(root, onward)
+        kinds = {r["kind"]: r["n"] for r in self.conn.execute(
+            "SELECT kind, count(*) AS n FROM edges WHERE dst=? GROUP BY kind", (root,))}
+        guesses = 0 if include_guess else self.conn.execute(
+            "SELECT count(*) FROM edges WHERE dst=? AND confidence='guess'", (root,)).fetchone()[0]
+        unresolved = self.conn.execute("SELECT count(*) FROM unresolved WHERE name=?",
+                                       (self.get_row(root)["name"],)).fetchone()[0]
+        row = self.get_row(root)
+        if guesses:
+            reason, code = f"只有推測的呼叫者（{guesses} 個），勾「包含推測」再查。", "guess_only"
+        elif row["kind"] == "module":
+            reason, code = "這個模組沒有派送紀錄（可能不在映像裡，或由其他模組載入）。", "module_not_dispatched"
+        elif not kinds:
+            reason, code = ("索引裡沒有任何地方呼叫或引用它" +
+                            (f"；有 {unresolved} 處同名呼叫沒解出來（經函式指標或變數），要看原始碼。" if unresolved
+                             else "，可能經函式指標呼叫，或沒有被用到。")), "no_caller"
+        else:
+            other = "、".join(sorted(kinds))
+            reason, code = f"只有不算流程的關係（{other}），沿這些關係追不到派送點。", "no_flow_caller"
+        nodes = [self.brief(self.get_row(nid)) for nid in ids]
+        return {"nodes": nodes, "edges": edges, "root": nodes[0], "reason": reason, "code": code,
+                "steps": len(edges)}
 
     def _boot_route(self, dispatch, ids, edges):
         phase = dispatch["phase"]
@@ -664,6 +729,36 @@ class Flow:
                     "SELECT s.node, s.line, s.text FROM strings s WHERE s.text LIKE ? LIMIT ?",
                     (f"%{q}%", limit - len(out))):
                 out.append({**self.brief(self.get_row(r["node"])), "string": f"L{r['line']}: {r['text']}"})
+        return out
+
+    def search_files(self, q, max_files=8, per_file=80):
+        """Source files of the build set whose name (or, with a `/`, whose path) contains `q`, each with the
+        functions and tables indexed from it. Files that are not in the build set have no nodes, so they
+        never show up here."""
+        q = (q or "").strip().replace("\\", "/")
+        if len(q) < 2:
+            return []
+        low = q.lower()
+        by_path = "/" in q
+        files = {}
+        for row in self.conn.execute(
+                "SELECT file, count(*) AS n FROM nodes WHERE file LIKE ? AND kind IN ('function', 'table') "
+                "GROUP BY file", (f"%{q}%",)):
+            base = row["file"].rsplit("/", 1)[-1]
+            if not by_path and low not in base.lower():
+                continue
+            stem = base.rsplit(".", 1)[0].lower()
+            rank = 0 if low in (base.lower(), stem) else 1 if base.lower().startswith(low) else 2
+            files[row["file"]] = (rank, len(row["file"]), row["n"])
+        out = []
+        for file in sorted(files, key=lambda f: files[f][:2])[:max_files]:
+            rows = self.conn.execute(
+                "SELECT * FROM nodes WHERE file=? AND kind IN ('function', 'table') ORDER BY line_start, name LIMIT ?",
+                (file, per_file)).fetchall()
+            module = rows[0]["module"] if rows else ""
+            out.append({"file": file, "module": self.module_name(module) if module else "",
+                        "phase": rows[0]["phase"] if rows else "", "count": files[file][2],
+                        "items": [self.brief(r) for r in rows]})
         return out
 
     def map_log(self, text, limit=None, compact=False, first=1, state=None):
