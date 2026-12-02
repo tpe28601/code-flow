@@ -238,3 +238,7 @@ body.cf-max .cf-log { --cf-log-h: 30vh; }
 .cf-open-row { display: flex; gap: var(--tb-space-2); margin: 4px 0 var(--tb-space-2); flex-wrap: wrap; }
 .cf-log-speed { width: auto; }
 .cf-log-boot { width: auto; max-width: 22rem; }
+.cf-log-find { display: flex; align-items: center; gap: 6px; padding: 4px var(--tb-space-3); border-bottom: 1px solid var(--tb-border); }
+.cf-log-find input { flex: 1 1 auto; min-width: 8rem; max-width: 32rem; }
+.cf-log-row mark { background: color-mix(in srgb, var(--tb-warning, #d9a400) 45%, transparent); color: inherit; border-radius: 2px; }
+.cf-log-row.cf-log-hit .cf-log-num { color: var(--tb-accent); font-weight: 600; }

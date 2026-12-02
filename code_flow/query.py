@@ -472,7 +472,9 @@ class Flow:
             out, state = logmap.map_lines(matcher, lines[start:start + 50000], start + 1, state)
             for item in out:
                 counts[item["kind"]] = counts.get(item["kind"], 0) + 1
-                last = item
+                raw_line = lines[item["n"] - 1][:1000]
+                if not (ignore_re and ignore_re.search(raw_line)) and not bootsplit.SESSION.search(raw_line):
+                    last = item   # a terminal menu line (`--ignore`) is not where the boot stopped
                 if item["kind"] == "load":
                     loads.append(item)
                     del loads[:-20]

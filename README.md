@@ -3,7 +3,7 @@
 把一個 BIOS（EDK2）平台**實際建置**的程式，整理成一份開機流程資料庫（SQLite），提供：
 
 - **網頁流程圖**：沿著 SEC → PEI → DXE → BDS 展開模組、函式、Protocol／PPI 和 Event callback。「SMM 模式」可另外查看系統管理模式的模組和 SMI handler。單擊選取，雙擊（或 Enter）展開下游；細節面板（空白鍵）固定有「展開下游／展開上游／展開上下游一層」三個按鈕，在原位展開、原位收合，另有關係清單、無法解析的呼叫。階段列是「跳到階段」：在目前畫布上跳過去，要只看該階段按「只看 DXE」。搜尋結果點一下就加入畫布並接上相關節點（已在畫布上的顯示「定位」），只想看細節按「預覽」。網址會帶目前畫面，可以直接貼給同事；畫布上的操作都可用「復原」還原。
-- **Log 播放器**：網頁上按「Log」貼上或開啟 DEBUG 序列埠 log，每一行會對回印出它的函式（檔案:行號），用 ↑／↓ 逐行切換，或按「▶ 自動」（空白鍵）一行行自己往下跑（最快和按住方向鍵一樣），遇到 ASSERT 停下；一份 log 有好幾次開機時，「開機 N 次」選單列出每一次（冷／暖開機、行範圍、PEIM／DXE 數、ASSERT 數），選了就跳過去；畫布同步標出目前跑到哪、從開機階段一路走到這裡的路徑。載入後先停在最後一個 ASSERT，沒有就停在最後一行有對到的地方。
+- **Log 播放器**：網頁上按「Log」貼上或開啟 DEBUG 序列埠 log，每一行會對回印出它的函式（檔案:行號），用 ↑／↓ 逐行切換，或按「▶ 自動」（空白鍵）一行行自己往下跑（極快同按住方向鍵；超快、飛快一次走 10／100 行），遇到 ASSERT 停下；一份 log 有好幾次開機時，「開機 N 次」選單列出每一次（冷／暖開機、行範圍、PEIM／DXE 數、ASSERT 數），選了就跳過去；上方的搜尋框可找 log 文字或函式名稱（Enter／Shift+Enter 前後跳，Ctrl+F 聚焦）；畫布同步標出目前跑到哪、從開機階段一路走到這裡的路徑。載入後停在最上面，有 ASSERT 時會提示在哪一行。
 - **開檔**：函式節點的細節面板有「以 Code 開啟」（跳到該行）和「在檔案總管顯示」。
 - **MCP server**：給 OpenCode 等 code agent 查詢，依問題單找到正確的 code，不會跑到其他平台的副本。
 - **CLI**：建索引、查詢、匯入開機 log、把 log 對回程式碼。
@@ -140,7 +140,7 @@ opencode mcp add --global
 - C++：`Class::Method` 保留類別名稱（`extern "C" {`、`namespace`、`class` 內的定義都會掃到）；`obj->Method()` 和類別方法內的非限定呼叫只在該類別的繼承鏈上找，不會連到無關類別或同名自由函式。
 - Protocol 實作表依 `.Member = Fn` 的名稱對應；照順序寫的初始化列表只有欄位數完全相符才用。巢狀成員 `X->A.B` 依完整路徑解析。綁定到 Protocol 的呼叫只找 install 該 GUID 的模組；萬用 stub、掛勾、只填少數成員的物件不當成實作；私有結構借用 Protocol 的成員型別、或整個嵌了一份 Protocol 時，只有該結構的物件真的交出去（install／PPI 描述符／回傳／`*Out = &Dev->PciIo`）才當成實作；呼叫端自己連結的實作優先。
 - 成員呼叫 `X->Member(...)` 找不到綁定的 Protocol 時，才用「哪裡把函式指派給 `.Member`」來猜；`X` 的宣告型別看得出來時，只接受同型別的指派（避免 Allocate、Free 這類同名成員亂連），否則記成 `member_type_mismatch`。
-- `gST->ConOut／ConIn／StdErr` 和 `gST->Console*Handle` 上的介面只連 console splitter 的實作（猜測沒猜到時直接用 splitter 自己的那個成員）；`mDevs[常數].Ptr->X ()` 只連寫進那個索引的物件。
+- `gST->ConOut／ConIn／StdErr` 和 `gST->Console*Handle` 上的 console 介面（SimpleTextIn／InEx／Out、SimplePointer、AbsolutePointer）只連 console splitter 的實作（猜測沒猜到時直接用 splitter 自己的那個成員）；存進結構欄位或經 `OUT` 參數轉手也追得到，但同一個欄位也從別處取得時不算；`mDevs[常數].Ptr->X ()` 只連寫進那個索引的物件。
 - PEI／SEC 與 DXE／SMM／BDS 之間不互連成員實作；註冊宿主要從模組進入點、函式庫建構子或 protocol／表格等來源出發，沿已編譯程式碼提到的名稱可達，否則它的註冊（連結時會被丟掉）移除；藏在「沒人 install 的 protocol」判斷式裡的註冊，都會移除；從未被設定的檔案層級指標（`STATIC`，或只有這個檔案用到的）不產生呼叫；跨行的 `#if … \` 條件會接起來求值，只在條件下定義的衍生巨集會依它的條件判斷。
 - `STATIC` 函式只連同一個 .c 的呼叫者；呼叫名稱是參數或區域變數（函式指標）時不連同名函式。
 - 資料表（有初始值的全域陣列／結構）會連 `uses_table`（哪些函式用到它）和 `table_fn`（表裡列了哪些函式）。

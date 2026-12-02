@@ -251,7 +251,10 @@
     var bb = eles.boundingBox(), area = visibleArea(), zoom = cy.zoom(), pan = cy.pan();
     var aw = area.x2 - area.x1, ah = area.y2 - area.y1;
     var fit = Math.min(aw / bb.w, ah / bb.h);
-    if (fit < zoom) { zoom = Math.max(cy.minZoom(), Math.min(zoom, Math.max(0.5, fit))); }
+    // While the log plays, the zoom is the user's (wheel / buttons): only pan, and pan at once, so a
+    // running animation never snaps the zoom back between ticks.
+    var playing = typeof logState !== 'undefined' && logState.play;
+    if (fit < zoom && !playing) { zoom = Math.max(cy.minZoom(), Math.min(zoom, Math.max(0.5, fit))); }
     function axis(lo, hi, min, max, cur, preferEnd) {
       var a = lo * zoom + cur, b = hi * zoom + cur;
       if (b - a > max - min) { return preferEnd ? max - b + cur : min - a + cur; }
@@ -268,6 +271,7 @@
       y: axis(bb.y1, bb.y2, area.y1, area.y2, pan.y, direction === 'in') };
     if (zoom === cy.zoom() && Math.abs(next.x - cy.pan().x) < 1 && Math.abs(next.y - cy.pan().y) < 1) { return; }
     cy.stop();
+    if (playing) { cy.pan(next); return; }
     cy.animate({ zoom: zoom, pan: next }, { duration: 260, easing: 'ease-out-quad' });
   }
 
@@ -1764,7 +1768,7 @@
 
   // ---- 開機 log 對照：一行一行看 log，畫布標出那一行是哪裡印的 ----
   var LOG_ROW = 20, LOG_MAX_BYTES = 256 * 1024 * 1024;
-  var logState = { play: null, ticking: false, lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, stats: '', platform: '', boots: [] };
+  var logState = { play: null, ticking: false, lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, stats: '', platform: '', boots: [], query: '', hits: [], hitSet: new Set() };
 
   function logOpen() { return !$('log-panel').hidden; }
 
@@ -1857,11 +1861,13 @@
       showLogInput(false);
       $('log-empty').hidden = true;
       $('log-view').hidden = false;
+      $('log-find').hidden = false;
       refreshLogRows();
-      // Start where the boot ended up: the last ASSERT, else the last line that maps to code.
-      var asserted = r.lines.filter(function (item) { return item.kind === 'assert'; }).pop();
-      var last = asserted || r.lines[r.lines.length - 1];
-      if (last) { gotoLogLine(last.n); }
+      runLogSearch();
+      // Start at the top (the first line that maps to code); End jumps to the end, the boot menu to a boot.
+      var asserts = r.lines.filter(function (item) { return item.kind === 'assert'; });
+      if (r.lines.length) { gotoLogLine(r.lines[0].n); }
+      if (asserts.length) { toast('這份 log 有 ' + asserts.length + ' 個 ASSERT（第一個在第 ' + asserts[0].n + ' 行）；搜尋 ASSERT 或按 End 到結尾。'); }
       $('log-view').focus();
     }).catch(function (err) {
       // Only the newest request of this platform reports: keep the last good result and say this one failed.
@@ -1959,19 +1965,80 @@
       var n = logState.visible[i], item = logState.map[n];
       var kind = item ? item.kind : 'none';
       var mark = { load: '▶', string: '●', assert: '⚠', none: '·' }[kind];
+      var hit = logState.query && logState.hitSet.has(n);
       html += '<div class="cf-log-row cf-log-' + kind + (item && item.sure === false ? ' cf-log-guess' : '') +
-        (n === logState.at ? ' cf-on' : '') + '" data-n="' + n + '" role="option"' +
+        (hit ? ' cf-log-hit' : '') + (n === logState.at ? ' cf-on' : '') + '" data-n="' + n + '" role="option"' +
         ' aria-selected="' + (n === logState.at) + '"><span class="cf-log-num">' + n + '</span><span class="cf-log-mark">' + mark +
-        '</span><span class="cf-log-text">' + esc(logState.lines[n - 1]) + '</span><span class="cf-log-to">' +
-        esc(logTargetText(item)) + '</span></div>';
+        '</span><span class="cf-log-text">' + markText(logState.lines[n - 1], hit) + '</span><span class="cf-log-to">' +
+        markText(logTargetText(item), hit) + '</span></div>';
     }
     // Rows flow normally below a top padding (the page's CSP forbids inline style attributes).
     rows.style.paddingTop = (first * LOG_ROW) + 'px';
     rows.innerHTML = html;
   }
 
+  // ---- log 搜尋 ----
+  function markText(text, hit) {
+    text = text || '';
+    var q = logState.query;
+    if (!hit || !q) { return esc(text); }
+    var lower = text.toLowerCase(), out = '', from = 0, at;
+    while ((at = lower.indexOf(q, from)) >= 0) {
+      out += esc(text.slice(from, at)) + '<mark>' + esc(text.slice(at, at + q.length)) + '</mark>';
+      from = at + q.length;
+    }
+    return out + esc(text.slice(from));
+  }
+
+  function runLogSearch() {
+    var q = $('log-q').value.trim().toLowerCase();
+    logState.query = q;
+    logState.hits = [];
+    logState.hitSet = new Set();
+    if (q) {
+      // Line text and the function it maps to, case-insensitive; a million lines take well under a second.
+      for (var i = 0; i < logState.lines.length; i++) {
+        var n = i + 1, item = logState.map[n];
+        if (logState.lines[i].toLowerCase().indexOf(q) >= 0 ||
+            (item && logTargetText(item).toLowerCase().indexOf(q) >= 0)) { logState.hits.push(n); }
+      }
+      logState.hitSet = new Set(logState.hits);
+    }
+    updateLogSearchCount();
+    renderLogRows();
+  }
+
+  function updateLogSearchCount() {
+    var hits = logState.hits || [], at = -1;
+    if (logState.hitSet.has(logState.at)) {
+      var lo = 0, hi = hits.length - 1;
+      while (lo <= hi) { var mid = (lo + hi) >> 1; if (hits[mid] === logState.at) { at = mid; break; } if (hits[mid] < logState.at) { lo = mid + 1; } else { hi = mid - 1; } }
+    }
+    $('log-q-count').textContent = !logState.query ? '' : !hits.length ? '找不到' :
+      (at >= 0 ? (at + 1) + ' / ' : '') + hits.length + ' 筆';
+    $('log-q-prev').disabled = $('log-q-next').disabled = !hits.length;
+  }
+
+  function stepLogSearch(dir) {
+    var hits = logState.hits || [];
+    if (!hits.length) { return; }
+    // Binary search for the next / previous hit after the current line.
+    var lo = 0, hi = hits.length;
+    while (lo < hi) { var mid = (lo + hi) >> 1; if (hits[mid] <= logState.at) { lo = mid + 1; } else { hi = mid; } }
+    var k = dir > 0 ? lo : lo - 1 - (hits[lo - 1] === logState.at ? 1 : 0);
+    var n = hits[(k + hits.length) % hits.length];
+    if (visibleIndex(n) < 0) {
+      // 只看對到的行 hides this hit: show every line so the jump lands on it.
+      $('log-only').checked = false;
+      refreshLogRows();
+      toast('這一筆沒有對到程式碼，已改成顯示全部的行。');
+    }
+    gotoLogLine(n);
+    updateLogSearchCount();
+  }
+
   function updateLogButtons() {
-    var index = logState.visible.indexOf(logState.at);
+    var index = visibleIndex(logState.at);
     $('log-prev').disabled = index <= 0;
     $('log-next').disabled = index < 0 ? !logState.visible.length : index >= logState.visible.length - 1;
     $('log-play').disabled = !logState.visible.length;
@@ -2046,15 +2113,23 @@
         // Remember where we were: indexOf over a million-line log on every tick is what slows playing down.
         var i = logState.visible[pos] === logState.at ? pos : visibleIndex(logState.at);
         if (!logOpen() || i < 0 || i >= logState.visible.length - 1) { setLogPlay(false); return; }
+        // "ms:lines": the faster settings move several lines per tick (only the last one redraws the canvas),
+        // but never past an ASSERT.
+        var speed = ($('log-speed').value || '100').split(':'), lines = Math.max(1, +speed[1] || 1);
+        var target = Math.min(logState.visible.length - 1, i + lines);
+        for (var k = i + 1; k < target; k++) {
+          var mid = logState.map[logState.visible[k]];
+          if (mid && mid.kind === 'assert') { target = k; break; }
+        }
         logState.ticking = true;
-        stepLog(1);
+        gotoLogLine(logState.visible[target]);
         logState.ticking = false;
-        pos = logState.visible[i + 1] === logState.at ? i + 1 : -1;
+        pos = target;
         var item = logState.map[logState.at];
         if (item && item.kind === 'assert') { setLogPlay(false); toast('停在 ASSERT（第 ' + item.n + ' 行）。'); return; }
-        logState.play = setTimeout(tick, +$('log-speed').value || 100);
+        logState.play = setTimeout(tick, +speed[0] || 100);
       };
-      logState.play = setTimeout(tick, +$('log-speed').value || 100);
+      logState.play = setTimeout(tick, +($('log-speed').value || '100').split(':')[0] || 100);
     }
     var b = $('log-play');
     b.setAttribute('aria-pressed', String(!!logState.play));
@@ -2071,6 +2146,7 @@
     scrollLogTo(n);
     renderLogRows();
     updateLogButtons();
+    if (logState.query) { updateLogSearchCount(); }
     var item = logState.map[n], shown = item || logItemAt(n);
     var alt = $('log-alt');
     if (!item) {
@@ -2208,6 +2284,26 @@
     $('log-next').addEventListener('click', function () { stepLog(1); });
     $('log-play').addEventListener('click', function () { setLogPlay(!logState.play); $('log-view').focus(); });
     $('log-speed').addEventListener('change', function () { if (logState.play) { setLogPlay(true); } });
+    var searchTimer = null;
+    $('log-q').addEventListener('input', function () {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(runLogSearch, 200);
+    });
+    $('log-q').addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        clearTimeout(searchTimer);
+        if ($('log-q').value.trim().toLowerCase() !== logState.query) { runLogSearch(); }
+        stepLogSearch(ev.shiftKey ? -1 : 1);
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault(); ev.stopPropagation();
+        $('log-q').value = '';
+        runLogSearch();
+        $('log-view').focus();
+      }
+    });
+    $('log-q-prev').addEventListener('click', function () { stepLogSearch(-1); });
+    $('log-q-next').addEventListener('click', function () { stepLogSearch(1); });
     $('log-boot').addEventListener('change', function () {
       var n = +$('log-boot').value;
       if (!n) { return; }
@@ -2227,6 +2323,11 @@
     });
     // Keys work anywhere in the panel (after pressing 上一行／下一行 too), except while typing.
     $('log-panel').addEventListener('keydown', function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'f' && !$('log-find').hidden) {
+        ev.preventDefault(); ev.stopPropagation();
+        $('log-q').focus(); $('log-q').select();
+        return;
+      }
       if (ev.target.closest('textarea, input, select, summary')) { return; }
       var page = Math.max(1, Math.floor($('log-view').clientHeight / LOG_ROW) - 1);
       var delta = { ArrowUp: -1, ArrowDown: 1, PageUp: -page, PageDown: page }[ev.key];
@@ -2520,6 +2621,16 @@
   function init() {
     cy = cytoscape({ container: $('graph'), style: graphStyle(), minZoom: 0.1, maxZoom: 3, wheelSensitivity: 0.15,
       boxSelectionEnabled: false });
+    // Cytoscape ignores the wheel for 250 ms after any scroll on the page, and the log player scrolls the
+    // log list on every tick: zoom here while it plays, the same way Cytoscape would.
+    $('graph').parentNode.addEventListener('wheel', function (e) {
+      if (!logState.play || !$('graph').contains(e.target)) { return; }
+      e.preventDefault();
+      e.stopPropagation();
+      var rect = $('graph').getBoundingClientRect();
+      var diff = -e.deltaY / 250 * (e.deltaMode === 1 ? 33 : 1) * 0.15;
+      cy.zoom({ level: cy.zoom() * Math.pow(10, diff), renderedPosition: { x: e.clientX - rect.left, y: e.clientY - rect.top } });
+    }, { capture: true, passive: false });
     // One click shows details, a double-click expands or collapses. Markers ("load more", "end") act on one click.
     cy.on('tap', function () {
       // Leave keyboard focus on the page, not on the last toolbar button, so Enter opens details.
@@ -2556,6 +2667,7 @@
       logState.stats = '';
       logState.lines = []; logState.map = {}; logState.order = []; logState.visible = []; logState.at = -1;
       $('log-view').hidden = true; $('log-empty').hidden = false; $('log-nomatch').hidden = true; $('log-alt').hidden = true; $('log-stats').textContent = ''; showBoots([]);
+      $('log-find').hidden = true; $('log-q').value = ''; logState.query = ''; logState.hits = []; logState.hitSet = new Set();
       clearInspector();
       search();
       try { localStorage.setItem('cf.platform', state.platform); } catch (e) { /* ignore */ }

@@ -577,6 +577,12 @@ class ProjectDefineTests(unittest.TestCase):
         self.assertEqual(cscan.scan(text, {"undefined": {"PROC_IF_PRESENT"}, "pcd": {}})["renames"],
                          {"sha_process_c": "sha_process"})
         self.assertEqual(cscan.scan(text)["renames"], {})   # both branches possible: keep the written name
+        # Round-12 A1: a CRLF file (any Windows checkout) is read the same way.
+        crlf = text.replace("\n", "\r\n")
+        r = cscan.scan(crlf, {"undefined": {"PROC_IF_PRESENT"}, "pcd": {}})
+        self.assertEqual(r["renames"], {"sha_process_c": "sha_process"})
+        self.assertEqual(r["renameCandidates"], {"sha_process_c": ["sha_process"]})
+        self.assertEqual(r["functions"][0]["line"], 6)
 
     def test_computed_include_and_names_defined_nowhere(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -889,6 +895,12 @@ class MemberResolutionTests(unittest.TestCase):
         ix.fp_assigns = defaultdict(list, {"ReadKeyStrokeEx": [("con", "Priv", "ConRead2", "c.c", 3, None),
                                                                ("kbd", "Dev", "KbdRead2", "k.c", 3, None)]})
         self.assertEqual(ix.console_impls("ReadKeyStrokeEx"), {"ConRead", "ConRead2"})
+        # Positional private data: no member table, the splitter's function named after the member.
+        ix.providers, ix.fp_assigns = {}, defaultdict(list)
+        ix.fn_info.update({"ConSplitterTextInReadKeyStrokeEx": {"name": "ConSplitterTextInReadKeyStrokeEx", "module": "con"},
+                           "ConSplitterTextInReadKeyStroke": {"name": "ConSplitterTextInReadKeyStroke", "module": "con"},
+                           "KbdReadKeyStrokeEx": {"name": "KbdReadKeyStrokeEx", "module": "kbd"}})
+        self.assertEqual(ix.console_impls("ReadKeyStrokeEx"), {"ConSplitterTextInReadKeyStrokeEx"})
         self.assertIsNotNone(indexer_mod.CONSOLE_SET.search("  gST->ConOut = &mConOut.TextOut;"))
         self.assertIsNone(indexer_mod.CONSOLE_SET.search("  if (gST->ConOut == NULL)"))
 
@@ -1009,6 +1021,23 @@ class MemberResolutionTests(unittest.TestCase):
         for attr in ("_assigns_by_fn", "_calls_by_arg", "_co_linked"):
             ix.__dict__.pop(attr, None)
         ix.modules["dci"]["libIds"] = ["sb", "pcie"]
+        edges.clear()
+        ix.stage_members()
+        self.assertEqual({d for s, d, c in edges if s == "DciEn"}, {"SbAndThenOr8"})
+        # Round-12 A4: a local handed to an init function that builds it and stores it in a field; another
+        # function passes that field on: `Lpm: DciEn (Handle->Acc)`, `Init: BuildSb (1, Acc); Handle->Acc = (T *) Acc;`.
+        ix.fn_info["DciEn"]["params"] = ["Acc"]
+        ix.fn_info["DciEn"]["varAssigns"] = {}
+        ix.fn_info["DciInit"]["calls"] = []
+        for n, calls, params in (("Lpm", [{"name": "DciEn", "args": ["Handle->Acc"], "line": 2}], ["Handle"]),
+                                 ("InitH", [{"name": "BuildSb", "args": ["1", "Acc"], "line": 2}], ["Handle", "Acc"])):
+            self.FNS[n] = "dci"
+            ix.fn_info[n] = {"name": n, "module": "dci", "file": f"{n}.c", "vars": {}, "params": params,
+                             "line": 1, "end": 4, "calls": calls}
+        ix.raw_lines["InitH.c"] = ["VOID InitH (H *Handle, SB_ACCESS *Acc) {", "  BuildSb (1, Acc);",
+                                   "  Handle->Acc = (REG_ACCESS *) Acc;", "}"]
+        for attr in ("_assigns_by_fn", "_calls_by_arg", "_co_linked", "_field_stores"):
+            ix.__dict__.pop(attr, None)
         edges.clear()
         ix.stage_members()
         self.assertEqual({d for s, d, c in edges if s == "DciEn"}, {"SbAndThenOr8"})
@@ -1274,6 +1303,23 @@ class MemberResolutionTests(unittest.TestCase):
         self.assertNotIn("KeyIn", ix.console_fields())
         ix.console_setters = {"con": 3}
         self.assertTrue(ix.console_receiver("Init", "m", ["Private", "TextInEx"], ["m"]))
+
+    def test_field_also_located_elsewhere_is_not_console_only(self):
+        # Round-12 A3 regression: a pointer field opened on the console handle and also filled by
+        # LocateProtocol may be any device's; a non-console protocol on that handle is not the console.
+        text = ("VOID Open (DEV *Device)\n{\n"
+                "  gBS->OpenProtocol (gST->ConsoleInHandle, &gEfiAbsolutePointerProtocolGuid, (VOID **) &(Device->AbsIf), H, NULL, 1);\n"
+                "  if (Device->AbsIf == NULL) {\n"
+                "    gBS->LocateProtocol (&gEfiAbsolutePointerProtocolGuid, NULL, (VOID **) &(Device->AbsIf));\n  }\n}\n"
+                "VOID Path (DEV *Device)\n{\n"
+                "  gBS->HandleProtocol (gST->ConsoleOutHandle, &gEfiDevicePathProtocolGuid, (VOID **) &mConPath);\n}\n")
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.raw_lines = {"a.c": text.splitlines()}
+        ix.fn_info = {f["name"]: {**f, "module": "m", "file": "a.c"} for f in cscan.scan(text)["functions"]}
+        ix.console_taint()
+        self.assertNotIn("AbsIf", ix.console_fields())
+        self.assertEqual(ix.console_vars["m"], set())
 
     def test_cpp_member_call_never_reaches_a_free_function(self):
         ix = self.make()

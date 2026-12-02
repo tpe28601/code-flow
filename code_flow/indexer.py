@@ -318,6 +318,9 @@ CONSOLE_FIELDS = ("ConIn", "ConOut", "StdErr")
 CONSOLE_HANDLES = ("ConsoleInHandle", "ConsoleOutHandle", "StandardErrorHandle")
 CONSOLE_SET = re.compile(r"\b(?:gST|SystemTable|mST|gSystemTable)\s*->\s*(?:ConIn|ConOut|StdErr|ConsoleInHandle|"
                          r"ConsoleOutHandle|StandardErrorHandle)\s*=(?!=)")
+# Interfaces the console splitter publishes on its virtual console handles.
+CONSOLE_GUID = re.compile(r"SimpleText(?:In(?:put)?(?:Ex)?|Out(?:put)?)|SIMPLE_TEXT_(?:INPUT|OUTPUT)|SimplePointer|"
+                          r"AbsolutePointer|SIMPLE_POINTER|ABSOLUTE_POINTER", re.I)
 PLAIN_REF = re.compile(r"&?[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*")
 CONSOLE_FROM = re.compile(r"^(?:gST|SystemTable|mST|gSystemTable)\s*->\s*(ConIn|ConOut|StdErr)$")
 # Edges that make a function reachable from somewhere.
@@ -2338,19 +2341,27 @@ class Indexer:
                 continue
             tainted = {v for v, src in (fn.get("varCopies") or {}).items() if re.search(handles, src or "")}
             tainted |= {m[1] for m in re.finditer(rf"\b([A-Za-z_]\w*)\s*=\s*[^;=]*\b(?:{handles})\b", body)}
-            for m in re.finditer(r"\b(?:HandleProtocol|OpenProtocol)\s*\(", body):
+            for m in re.finditer(r"\b(HandleProtocol|OpenProtocol|LocateProtocol)\s*\(", body):
                 close = cscan.match_brace(body, m.end() - 1, "(", ")")
                 args = cscan.split_args(body[m.end():close]) if close > m.end() else []
                 if len(args) < 3:
                     continue
                 first = args[0].replace(" ", "")
-                if not (re.search(handles, first) or last_ident(first) in tainted or first in tainted):
-                    continue
-                out = re.sub(r"^\(\s*[^()]*\)\s*", "", args[2].strip())
+                out = re.sub(r"^\(\s*[^()]*\)\s*", "", args[2].strip()).strip("() ")
                 name = (IDENT_RE.findall(out) or [""])[-1]
-                if name and ("->" in out or "." in out):
+                field = name if name and ("->" in out or "." in out) else None
+                on_console = m[1] != "LocateProtocol" and (
+                    re.search(handles, first) or last_ident(first) in tainted or first in tainted)
+                # Only the console interfaces the splitter publishes on its handle count; another protocol
+                # opened on gST->ConsoleInHandle (or one located anywhere) is not the console (Round-12 A3).
+                console_guid = CONSOLE_GUID.search(args[0 if m[1] == "LocateProtocol" else 1])
+                if not (on_console and console_guid):
+                    if field:
+                        self.other_field_sets[field] = self.other_field_sets.get(field, 0) + 1
+                    continue
+                if field:
                     # `(VOID **) &Private->TextInEx`: that field holds the console interface.
-                    self.console_field_sets[name] += 1
+                    self.console_field_sets[field] += 1
                     continue
                 if not name:
                     continue
@@ -2624,9 +2635,16 @@ class Indexer:
             idx = params.index(root)
             for cfid, call in self._callers.get(fn["name"], ())[:20]:
                 if idx < len(call["args"]):
-                    names = IDENT_RE.findall(CAST_PREFIX.sub("", call["args"][idx]))
+                    arg = CAST_PREFIX.sub("", call["args"][idx]).strip()
+                    names = IDENT_RE.findall(arg)
                     if names:
                         sources.append((cfid, names[0]))
+                    if len(names) >= 2 and ("->" in arg or "." in arg):
+                        # `ClkReq (Handle->Acc)`: whoever stored into `->Acc` (`Handle->Acc = (T *) Acc;`)
+                        # passed that object on; its builder is found from there (Round-12 A4).
+                        linked = self.co_linked(self.fn_info[cfid]["module"])
+                        sources.extend((sfid, src) for sfid, src in self.field_stores().get(names[-1], ())
+                                       if self.fn_info[sfid]["module"] in linked)
         elif root in (fn.get("vars") or {}):
             sources.append((fid, root))
         found = set()
@@ -2651,6 +2669,23 @@ class Indexer:
                     if self.fn_info[bfid]["module"] in linked:
                         found |= self._assigns_by_fn.get((bfid, member), set())
         return found
+
+    def field_stores(self):
+        """field -> [(fn id, name stored)] for `X->Field = (T *) &Name;` statements (built once)."""
+        if not hasattr(self, "_field_stores"):
+            self._field_stores = defaultdict(list)
+            store = re.compile(r"(?:->|\.)\s*([A-Za-z_]\w*)\s*=(?!=)\s*(?:\(\s*[A-Za-z_][\w\s\*]*\)\s*)*&?\s*([A-Za-z_]\w*)\s*;")
+            for sfid, info in self.fn_info.items():
+                lines = self.raw_lines.get(info.get("file"), [])
+                if not info.get("line") or not lines:
+                    continue
+                body = "\n".join(lines[info["line"] - 1:info.get("end") or info["line"]])
+                if "=" not in body:
+                    continue
+                for m in store.finditer(body):
+                    if m[2] not in ("NULL", "TRUE", "FALSE"):
+                        self._field_stores[m[1]].append((sfid, m[2]))
+        return self._field_stores
 
     def calls_with_arg(self, name):
         """[(fn id, call)] whose arguments mention `name` (built once, on first use)."""
@@ -2799,6 +2834,16 @@ class Indexer:
         found = {fn for p in self.providers.values() if p["module"] in mods
                  for path, fn in p["paths"].items() if path and path[-1] == member}
         found |= {t for m, _, t, *_ in self.fp_assigns.get(member, ()) if m in mods}
+        if not found and mods:
+            # The splitter's private data is filled positionally (`{ Sig, NULL, { Reset, ReadKeyStroke }, ...}`),
+            # which the member-name table cannot read: its function named after the member
+            # (`ConSplitterTextInReadKeyStrokeEx` for ReadKeyStrokeEx) is the one (#65).
+            if not hasattr(self, "_console_fns"):
+                self._console_fns = [f for f, info in self.fn_info.items() if info.get("module") in mods]
+            found = {f for f in self._console_fns
+                     if self.fn_info[f]["name"].endswith(member) and self.fn_info[f]["name"] != member}
+            if found:
+                self.stats["members.console_splitter_by_name"] += 1
         return found
 
     def console_receiver(self, fid, module, chain, scope):

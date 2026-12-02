@@ -501,6 +501,10 @@ def drop_debug_code(cleaned):
 
 
 def scan(text, known=None):
+    if "\r" in text:
+        # Windows checkouts are CRLF: `$` in a MULTILINE pattern does not match before `\r`, which made
+        # every `#define A B` line invisible to RENAME (Round-12 A1). Line numbers stay the same.
+        text = text.replace("\r\n", "\n")
     literals = []
     base = clean(text, literals)
     undecided = set()

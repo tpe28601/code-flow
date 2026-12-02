@@ -168,7 +168,7 @@
           <button id="log-next" class="tb-btn tb-btn--sm" type="button" title="下一行（↓）" disabled>▼</button>
           <button id="log-play" class="tb-btn tb-btn--sm" type="button" title="自動一行一行往下（空白鍵）" aria-pressed="false" disabled>▶ 自動</button>
           <select id="log-speed" class="tb-select tb-select--sm cf-log-speed" title="自動播放的速度" aria-label="自動播放的速度">
-            <option value="30">極快（同按住方向鍵）</option><option value="100" selected>快（每秒 10 行）</option><option value="300">中（0.3 秒）</option><option value="1000">慢（每秒一行）</option>
+            <option value="30:100">飛快（每秒約 3000 行）</option><option value="30:10">超快（每秒約 300 行）</option><option value="30">極快（同按住方向鍵）</option><option value="100" selected>快（每秒 10 行）</option><option value="300">中（0.3 秒）</option><option value="1000">慢（每秒一行）</option>
           </select>
           <button id="log-load" class="tb-btn tb-btn--sm" type="button">開啟檔案…</button>
           <button id="log-paste" class="tb-btn tb-btn--sm" type="button">貼上</button>
@@ -181,6 +181,12 @@
             <button id="log-apply" class="tb-btn tb-btn--sm tb-btn--primary" type="button">開始對照</button>
             <button id="log-cancel" class="tb-btn tb-btn--sm" type="button">取消</button>
           </div>
+        </div>
+        <div id="log-find" class="cf-log-find tb-small" hidden>
+          <input id="log-q" class="tb-input tb-input--sm" type="search" placeholder="搜尋 log 文字或函式名稱（Enter 下一個、Shift+Enter 上一個）" aria-label="搜尋 log">
+          <button id="log-q-prev" class="tb-btn tb-btn--sm" type="button" title="上一個（Shift+Enter）" disabled>▲</button>
+          <button id="log-q-next" class="tb-btn tb-btn--sm" type="button" title="下一個（Enter）" disabled>▼</button>
+          <span id="log-q-count" class="tb-muted"></span>
         </div>
         <div id="log-alt" class="cf-log-alt tb-small" hidden></div>
         <div id="log-empty" class="cf-log-empty tb-muted">開啟或貼上一份 DEBUG 開機 log。之後用 ↑ ↓ 一行一行看，畫布會標出那一行是哪個函式印的，以及從開機階段走到那裡的路徑。</div>

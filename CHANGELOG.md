@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.4.8] - 2026-12-02
+
+log 面板加搜尋，並依第 12 輪續驗修正：CRLF 檔的改名巨集、console 欄位回歸、builder 經欄位轉手。
+
+### Added
+- log 面板搜尋列：比對 log 文字與對到的函式名稱（不分大小寫），顯示「第幾筆／共幾筆」，Enter 下一筆、Shift+Enter 上一筆、Esc 清除；在 log 面板按 Ctrl+F 跳到搜尋框。符合的字會標亮；「只看對到的行」藏住的那一筆會自動改成顯示全部。
+- 自動播放加「超快」（一次走 10 行，每秒約 300 行）與「飛快」（一次走 100 行，每秒約 3000 行），只有最後一行更新畫布；不會跳過 ASSERT，遇到就停。
+
+### Changed
+- log 載入後停在最上面（第一行對到程式碼的地方）；有 ASSERT 時跳出提示（第幾行、可搜尋 ASSERT 或按 End 到結尾）。
+
+### Fixed
+- Log 自動播放時滑鼠滾輪縮放沒反應（Cytoscape 在頁面捲動後 250 ms 內會忽略滾輪，而播放每一步都會捲動 log 清單）；播放中改由本工具處理滾輪，且跟隨畫面只平移、不再改縮放。
+- CRLF 換行的原始碼（Windows checkout 幾乎都是）裡的 `#define A_c B` 改名之前完全認不到：MULTILINE 正則的 `$` 不會在 `\r` 前成立。掃描前先把 CRLF 換成 LF（行號不變），改名與 linker map 判斷才真的會跑（#79，Round-12 A1）。其他以 `$` 結尾的正則都用 `\s*$`，不受影響。
+- console 欄位判斷造成的回歸：在 `gST->ConsoleInHandle` 上開啟的介面，只有 console splitter 會發布的那幾種（SimpleTextIn／InEx／Out、SimplePointer、AbsolutePointer）才算 console；同一個欄位若也經 `LocateProtocol`／其他 handle 的 `HandleProtocol`／`OpenProtocol` 取得，就不算「只被 console 設定過」，成員呼叫照原本的方式解析（Round-12 A3 回歸）。
+- console 接收者找 splitter 實作時，splitter 的私有資料是照順序初始化、讀不到成員名稱的情況，改用「splitter 模組裡以成員名稱結尾的函式」（`…ReadKeyStrokeEx`）（#65）。
+- builder 判斷多追一層結構欄位：呼叫端傳的是 `Handle->Acc`，而某個函式 `BuildX (…, Acc); Handle->Acc = (T *) Acc;` 把 builder 建好的物件存進這個欄位時，用 builder 指派的函式（Round-12 A4）。
+- `analyze-log` 的 `--ignore` 也讓符合的行不會被當成「最後對到的行」（終端機選單之類）。
+
 ## [0.4.7] - 2026-12-02
 
 log 開機次數與順序統計，並依第 12 輪實機驗證修正。
