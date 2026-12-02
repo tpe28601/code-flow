@@ -73,6 +73,18 @@ TOOLS = {
         {"log": {"type": "string", "minLength": 1, "maxLength": 200000,
                  "description": "Log text, several lines (the last ~50-200 lines before the problem work best)"},
          "limit": integer(1, 500)}, ["log"]),
+    "analyze_log": tool(
+        "Check a whole BIOS DEBUG/serial log FILE (any size) in one call: where it stopped (last line, last "
+        "module loaded, last line that maps to code), every ASSERT with its function and file:line, lines that "
+        "look like errors (ERROR, failed, exceptions, EFI error names) with the function that printed them, the "
+        "modules loaded last, and the tail of the log with each line's function. Start here when asked whether "
+        "a log has a problem; then use read_code / callers / trace on the functions it names, and call again "
+        "with `around` to see the lines around one line number.",
+        {"path": {"type": "string", "minLength": 1, "maxLength": 1024,
+                  "description": "Path of the log file on this computer"},
+         "log": {"type": "string", "minLength": 1, "maxLength": 2000000,
+                 "description": "Log text, when there is no file"},
+         "tail": integer(1, 400), "around": integer(1, 10**8), "window": integer(1, 200)}),
 }
 
 
@@ -199,6 +211,9 @@ class Server:
                 for cand in item.get("candidates", ()):
                     cand.pop("node", None)
             return result
+        if name == "analyze_log":
+            return flow.analyze_log(args.get("path"), args.get("log"), args.get("tail", 40), args.get("around"),
+                                    args.get("window", 20))
         raise ToolError("UNKNOWN_TOOL", name)
 
 

@@ -235,3 +235,5 @@ body.cf-no-left .cf-body, body.cf-max .cf-body { grid-template-columns: minmax(0
 .cf-log-guess .cf-log-mark { opacity: .55; }
 body.cf-max .cf-log { --cf-log-h: 30vh; }
 @media (max-width: 700px) { .cf-log { --cf-log-h: 40vh; } .cf-log-to { display: none; } }
+.cf-open-row { display: flex; gap: var(--tb-space-2); margin: 4px 0 var(--tb-space-2); flex-wrap: wrap; }
+.cf-log-speed { width: auto; }

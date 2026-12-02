@@ -1062,7 +1062,9 @@
     if (!n) { return; }
     var trail = [n.phase, n.module].filter(Boolean).join(' › ');
     var html = (trail ? '<div class="cf-pos">' + esc(trail) + '</div>' : '') +
-      (n.at ? '<div class="cf-at">' + esc(n.at) + '</div>' : '');
+      (n.at ? '<div class="cf-at">' + esc(n.at) + '</div><div class="cf-open-row">' +
+        '<button type="button" class="tb-btn tb-btn--sm" data-act="open-code" title="在 VS Code 開到這一行">VS Code 開啟</button>' +
+        '<button type="button" class="tb-btn tb-btn--sm" data-act="open-explorer" title="在檔案總管選取這個檔案">檔案總管</button></div>' : '');
     if (n.kind === 'fv') {
       html += '<p>' + esc(n.count) + (n.phase === 'SMM' ? ' 個模組，展開後依索引順序排列。' : ' 個模組，展開後依開機順序排列。') + '</p>';
     }
@@ -1761,8 +1763,8 @@
   }
 
   // ---- 開機 log 對照：一行一行看 log，畫布標出那一行是哪裡印的 ----
-  var LOG_ROW = 20, LOG_MAX_BYTES = 24 * 1024 * 1024;
-  var logState = { lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, stats: '', platform: '' };
+  var LOG_ROW = 20, LOG_MAX_BYTES = 256 * 1024 * 1024;
+  var logState = { play: null, ticking: false, lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, stats: '', platform: '' };
 
   function logOpen() { return !$('log-panel').hidden; }
 
@@ -1770,7 +1772,7 @@
     $('log-panel').hidden = !open;
     $('btn-log').setAttribute('aria-pressed', String(open));
     if (open && !logState.lines.length) { showLogInput(true); }
-    if (!open) { logState.token++; clearLogMarks(); }   // a route still on its way must not move the canvas
+    if (!open) { logState.token++; clearLogMarks(); setLogPlay(false); }   // a route still on its way must not move the canvas
   }
 
   function showLogInput(show) {
@@ -1778,24 +1780,39 @@
     if (show) { $('log-input').focus(); }
   }
 
-  // The server answers in compact form (ids only, each node once): give each line back its node and site.
+  // The server answers in compact form (ids only, each node once): each line points at its shared node;
+  // the site text and the other candidates are built only when a line is shown (a 50 MB log has a million).
+  function logSite(node, line) {
+    var at = (node && node.at) || '';
+    return line && at ? at.replace(/:\d+$/, '') + ':' + line : at;
+  }
+
   function expandLogItem(item, nodes) {
-    function site(id, line) {
-      var at = (nodes[id] || {}).at || '';
-      return line && at ? at.replace(/:\d+$/, '') + ':' + line : at;
-    }
     item.node = nodes[item.id];
-    item.at = site(item.id, item.line);
     item.id = item.node.id;
     item.module = item.kind === 'load' ? item.id : item.module === undefined ? '' : nodes[item.module].id;
     if (item.candidates) {
-      item.candidates = item.candidates.map(function (pair) {
-        var n = nodes[pair[0]];
-        return { id: n.id, line: pair[1], at: site(pair[0], pair[1]), node: n, name: n.name, module: n.module,
-          kind: n.kind, phase: n.phase };
-      });
+      item.pairs = item.candidates;
+      item.nodes = nodes;
+      item.candidates = null;
     }
     return item;
+  }
+
+  function logAt(item) {
+    return item.at || logSite(item.node, item.line);
+  }
+
+  function logCandidates(item) {
+    if (!item.candidates && item.pairs) {
+      item.candidates = item.pairs.map(function (pair) {
+        var n = item.nodes[pair[0]];
+        return { id: n.id, line: pair[1], at: logSite(n, pair[1]), node: n, name: n.name, module: n.module,
+          kind: n.kind, phase: n.phase };
+      });
+      item.pairs = item.nodes = null;
+    }
+    return item.candidates || [];
   }
 
   function loadLogText(text) {
@@ -1803,6 +1820,7 @@
     if (!text || !text.trim()) { return; }
     // Its own counter: stepping through the old log while this one is mapped must not discard the result.
     var platform = state.platform, token = ++logState.loadToken;
+    setLogPlay(false);
     var lines = text.split(/\r?\n/);
     if (lines.length && lines[lines.length - 1] === '') { lines.pop(); }
     // A long log goes in pieces: each answer stays small, and the stats line shows how far it got.
@@ -1840,9 +1858,10 @@
       $('log-empty').hidden = true;
       $('log-view').hidden = false;
       refreshLogRows();
-      var asserted = r.lines.filter(function (item) { return item.kind === 'assert'; })[0];
-      var first = asserted || r.lines[0];
-      if (first) { gotoLogLine(first.n); }
+      // Start where the boot ended up: the last ASSERT, else the last line that maps to code.
+      var asserted = r.lines.filter(function (item) { return item.kind === 'assert'; }).pop();
+      var last = asserted || r.lines[r.lines.length - 1];
+      if (last) { gotoLogLine(last.n); }
       $('log-view').focus();
     }).catch(function (err) {
       // Only the newest request of this platform reports: keep the last good result and say this one failed.
@@ -1866,7 +1885,7 @@
 
   function logTargetText(item) {
     if (!item) { return ''; }
-    var node = item.node || {}, at = item.at || node.at || '';
+    var node = item.node || {}, at = logAt(item);
     var label = item.kind === 'load' ? '載入 ' + (node.name || '') : (item.kind === 'assert' ? 'ASSERT → ' : '→ ') + (node.name || '');
     return label + (item.kind !== 'load' && at ? '（' + at.split('/').pop() + '）' : '') +
       (item.picked ? '（手選）' : item.sure === false ? ' ?' : '');
@@ -1897,6 +1916,7 @@
     var index = logState.visible.indexOf(logState.at);
     $('log-prev').disabled = index <= 0;
     $('log-next').disabled = index < 0 ? !logState.visible.length : index >= logState.visible.length - 1;
+    $('log-play').disabled = !logState.visible.length;
   }
 
   function stepLog(delta) {
@@ -1929,8 +1949,8 @@
   // The user picked another candidate for a line: it becomes that line's answer for the list, the canvas
   // and the unmatched lines after it; the previous answer joins the other candidates.
   function pickLogCandidate(item, index) {
-    var c = item.candidates[index], node = item.node || { id: item.id };
-    item.candidates[index] = { id: item.id, line: item.line, at: item.at, node: node, name: node.name,
+    var c = logCandidates(item)[index], node = item.node || { id: item.id };
+    item.candidates[index] = { id: item.id, line: item.line, at: logAt(item), node: node, name: node.name,
       module: node.module, kind: node.kind, phase: node.phase };
     item.id = c.id;
     item.line = c.line;
@@ -1941,7 +1961,36 @@
     $('log-view').focus();   // the clicked button is gone after the redraw: keep ↑／↓ working
   }
 
+  // 自動：step down one visible line at the chosen pace; any other move (keys, clicks, a new log) stops it.
+  function setLogPlay(on) {
+    clearTimeout(logState.play);
+    logState.play = null;
+    if (on) {
+      var index = logState.visible.indexOf(logState.at);
+      if (index < 0 || index >= logState.visible.length - 1) {
+        logState.ticking = true;
+        gotoLogLine(logState.visible[0]);    // at the end (or nowhere): start again from the top
+        logState.ticking = false;
+      }
+      var tick = function () {
+        var i = logState.visible.indexOf(logState.at);
+        if (!logOpen() || i < 0 || i >= logState.visible.length - 1) { setLogPlay(false); return; }
+        logState.ticking = true;
+        stepLog(1);
+        logState.ticking = false;
+        var item = logState.map[logState.at];
+        if (item && item.kind === 'assert') { setLogPlay(false); toast('停在 ASSERT（第 ' + item.n + ' 行）。'); return; }
+        logState.play = setTimeout(tick, +$('log-speed').value || 1000);
+      };
+      logState.play = setTimeout(tick, +$('log-speed').value || 1000);
+    }
+    var b = $('log-play');
+    b.setAttribute('aria-pressed', String(!!logState.play));
+    b.textContent = logState.play ? '⏸ 停止' : '▶ 自動';
+  }
+
   function gotoLogLine(n) {
+    if (!logState.ticking && logState.play) { setLogPlay(false); }
     logState.at = n;
     scrollLogTo(n);
     renderLogRows();
@@ -1951,7 +2000,7 @@
     if (!item) {
       alt.hidden = false;
       alt.textContent = shown ? '第 ' + n + ' 行對不到程式碼，畫布停在第 ' + shown.n + ' 行的位置。' : '第 ' + n + ' 行對不到程式碼。';
-    } else if (item.candidates && item.candidates.length) {
+    } else if (logCandidates(item).length) {
       alt.hidden = false;
       alt.innerHTML = (item.picked ? '已改看你選的函式，' : item.sure === false ? '這段文字不只一個地方會印，' : '') + '其他可能：' + item.candidates.map(function (c, i) {
         // Same-named functions live in different modules: show the module so the choices differ.
@@ -2056,7 +2105,7 @@
       var file = this.files[0];
       this.value = '';
       if (!file) { return; }
-      if (file.size > LOG_MAX_BYTES) { toast('log 超過 24 MB，請先擷取需要的那一段。'); return; }
+      if (file.size > LOG_MAX_BYTES) { toast('log 超過 256 MB，請先擷取需要的那一段。'); return; }
       file.text().then(function (text) { $('log-input').value = ''; loadLogText(text); }).catch(showError);
     });
     $('log-show-all').addEventListener('click', function () {
@@ -2081,6 +2130,8 @@
     });
     $('log-prev').addEventListener('click', function () { stepLog(-1); });
     $('log-next').addEventListener('click', function () { stepLog(1); });
+    $('log-play').addEventListener('click', function () { setLogPlay(!logState.play); $('log-view').focus(); });
+    $('log-speed').addEventListener('change', function () { if (logState.play) { setLogPlay(true); } });
     $('log-view').addEventListener('scroll', function () { requestAnimationFrame(renderLogRows); });
     $('log-rows').addEventListener('click', function (ev) {
       var row = ev.target.closest('[data-n]');
@@ -2088,13 +2139,18 @@
     });
     $('log-alt').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-alt]'), item = logState.map[logState.at];
-      if (b && item && item.candidates[+b.dataset.alt]) { pickLogCandidate(item, +b.dataset.alt); }
+      if (b && item && logCandidates(item)[+b.dataset.alt]) { pickLogCandidate(item, +b.dataset.alt); }
     });
     // Keys work anywhere in the panel (after pressing 上一行／下一行 too), except while typing.
     $('log-panel').addEventListener('keydown', function (ev) {
       if (ev.target.closest('textarea, input, select, summary')) { return; }
       var page = Math.max(1, Math.floor($('log-view').clientHeight / LOG_ROW) - 1);
       var delta = { ArrowUp: -1, ArrowDown: 1, PageUp: -page, PageDown: page }[ev.key];
+      if (ev.key === ' ' && !ev.target.closest('button')) {
+        ev.preventDefault(); ev.stopPropagation();
+        if (logState.visible.length) { setLogPlay(!logState.play); }
+        return;
+      }
       if (delta) { ev.preventDefault(); ev.stopPropagation(); stepLog(delta); }
       else if (ev.key === 'Home' || ev.key === 'End') {
         ev.preventDefault(); ev.stopPropagation();
@@ -2412,6 +2468,7 @@
       state.indexed = false;
       logState.token++;
       logState.loadToken++;
+      setLogPlay(false);
       logState.stats = '';
       logState.lines = []; logState.map = {}; logState.order = []; logState.visible = []; logState.at = -1;
       $('log-view').hidden = true; $('log-empty').hidden = false; $('log-nomatch').hidden = true; $('log-alt').hidden = true; $('log-stats').textContent = '';
@@ -2566,6 +2623,10 @@
         return;
       }
       switch (target.dataset.act) {
+        case 'open-code': case 'open-explorer':
+          api('/api/open', null, { platform: state.platform, node: id,
+            with: target.dataset.act === 'open-code' ? 'code' : 'explorer' }).catch(showError);
+          break;
         case 'expand': onTap(node); break;
         case 'pin': setPinned(node, !node.locked()); break;
         case 'hide': hideNodes(node); break;

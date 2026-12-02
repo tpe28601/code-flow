@@ -84,13 +84,20 @@ class ImageReportTests(unittest.TestCase):
         def fv(name, parent, *files):
             return {"name": name, "parent": parent, "files": len(files),
                     "fileList": [{"guid": g.lower(), "name": n, "size": 1} for g, n in files]}
+        # PlatPei: the build rewrote its FILE_GUID (#78), the name still finds it. TimerDxe sits in an FV
+        # listed outside the FD regions: never dispatched here, dropped and counted.
         report = {"schema": 1, "fds": [{"name": "PLATFORMA", "fvs": [
-            fv("FVPRE", "", ("9A2E3F10-1111-4B2C-9D51-0123456789AB", "PlatPei")),
+            fv("FVPRE", "", ("00000000-2222-4B2C-9D51-0123456789AB", "PlatPei")),
             fv("FVMAIN", "FVOUTER", ("1A1E4886-9517-440e-9FDE-3BE44CEE2136", "CpuDxe"))],
             "fvsOutside": [fv("FVSPARE", "", ("F2765DEC-6B41-11D5-8E71-00902707B35E", "TimerDxe"))]}]}
         meta, rows = self.index(report)
         self.assertEqual(rows, [("FVPRE", "image", "PlatPei"), ("FVMAIN", "image", "CpuDxe")])
-        self.assertTrue(any("TimerDxe" in w and "1 個在映像外" in w for w in meta["warnings"]))
+        self.assertEqual((meta["stats"]["image.guid_mismatch_name_matched"], meta["stats"]["image.outside_skipped"]), (1, 1))
+        self.assertTrue(any("fvsOutside" in w and "TimerDxe" in w for w in meta["warnings"]))
+        del report["fds"][0]["fvsOutside"]
+        meta, rows = self.index(report)
+        self.assertEqual([r[2] for r in rows], ["PlatPei", "CpuDxe"])
+        self.assertTrue(any("TimerDxe" in w and "不在映像裡" in w for w in meta["warnings"]))
         # Without a report the FDF still decides, and TimerDxe stays.
         meta, rows = self.index(None)
         self.assertIn(("DXEFV", "fdf", "TimerDxe"), rows)
@@ -524,6 +531,14 @@ class ProjectDefineTests(unittest.TestCase):
             ix, rec = self.make_tu(root, ["Mod"], seen={"NEON_A", "NEON_B"})
             self.assertEqual(self.calls_of(ix, rec, src, live), ["Plain"])
 
+    def test_function_renamed_by_a_live_define(self):
+        # #79: `#define proc_c proc` in the compiled branch: the function is linked (and called) as `proc`.
+        text = ("#if defined(PROC_IF_PRESENT)\n#define sha_process_c sha_process_c\n#else\n"
+                "#define sha_process_c sha_process\n#endif\nint sha_process_c (int x)\n{\n  return x;\n}\n")
+        self.assertEqual(cscan.scan(text, {"undefined": {"PROC_IF_PRESENT"}, "pcd": {}})["renames"],
+                         {"sha_process_c": "sha_process"})
+        self.assertEqual(cscan.scan(text)["renames"], {})   # both branches possible: keep the written name
+
     def test_computed_include_and_names_defined_nowhere(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -829,6 +844,12 @@ class MemberResolutionTests(unittest.TestCase):
         ix.fn_info["Caller"]["varCopies"] = {"Out": "gST->ConOut"}
         self.assertTrue(ix.console_receiver("Caller", "user", ["Out"], scope))
         self.assertFalse(ix.console_receiver("Caller", "user", ["PciIo"], scope))
+        # #65 (F7): the guess may never reach the splitter; its own member is taken directly.
+        ix.providers = {("con", "mTextInEx", "T"): {"module": "con", "paths": {("ReadKeyStrokeEx",): "ConRead"}},
+                        ("kbd", "mKbd", "T"): {"module": "kbd", "paths": {("ReadKeyStrokeEx",): "KbdRead"}}}
+        ix.fp_assigns = defaultdict(list, {"ReadKeyStrokeEx": [("con", "Priv", "ConRead2", "c.c", 3, None),
+                                                               ("kbd", "Dev", "KbdRead2", "k.c", 3, None)]})
+        self.assertEqual(ix.console_impls("ReadKeyStrokeEx"), {"ConRead", "ConRead2"})
         self.assertIsNotNone(indexer_mod.CONSOLE_SET.search("  gST->ConOut = &mConOut.TextOut;"))
         self.assertIsNone(indexer_mod.CONSOLE_SET.search("  if (gST->ConOut == NULL)"))
 
@@ -898,6 +919,49 @@ class MemberResolutionTests(unittest.TestCase):
         ix.stage_members()
         self.assertEqual({d for s, d, c in edges if s == "TrInit"}, {"AccGetLoc"})
         self.assertNotIn("AccGetLoc", {d for s, d, c in edges if s == "TrOther"})
+
+    def test_receiver_origin_decides_between_shims(self):
+        # F2a: a PciIo handed in as a parameter is a real PCI I/O protocol; another library's private
+        # PCI_IO object with its own Pci.Write proves nothing about it.
+        # F2b: the caller built the object with a builder that set AndThenOr8: that one, not a same-named
+        # member of another structure.
+        self.FNS = dict(self.FNS)
+        ix = self.make()
+        ix.structs["REG_ACCESS"] = ["AndThenOr8"]
+        fns = (("ShimWrite", "wake", {}, []), ("WakeInit", "wake", {}, []),
+               ("Hda", "audio", {"PciIo": "PCI_IO"}, ["PciIo"]),
+               ("BuildSb", "sb", {}, ["Index", "Sb"]), ("SbAndThenOr8", "sb", {}, []),
+               ("PcieInit", "pcie", {}, ["Cfg"]), ("PcieAndThenOr8", "pcie", {}, []),
+               ("DciEn", "dci", {"Acc": "REG_ACCESS"}, ["Acc"]), ("DciInit", "pchdrv", {"SbObj": "SB_ACCESS"}, []))
+        for n, m, v, params in fns:
+            self.FNS[n] = m
+            ix.fn_info[n] = {"name": n, "module": m, "file": f"{m}.c", "vars": v, "params": params,
+                             "line": 1, "end": 1, "calls": []}
+        ix.fn_info["DciInit"]["calls"] = [{"name": "BuildSb", "args": ["1", "&SbObj"], "line": 2},
+                                          {"name": "DciEn", "args": ["&SbObj.Access"], "line": 3}]
+        for m in ("wake", "audio", "sb", "pcie", "dci"):
+            ix.modules[m] = {"phase": "", "libIds": [], "isLib": True}
+        ix.modules["pchdrv"] = {"phase": "DXE", "libIds": ["wake", "audio", "sb", "pcie", "dci", "bus"]}
+        ix.globals["wake"]["mXhciPciIo"] = {"type": "PCI_IO", "init": None, "file": "wake.c", "line": 1}
+        ix.member_assigns += [("WakeInit", "wake", "wake.c", "mXhciPciIo.Pci", "Write", "ShimWrite"),
+                              ("BuildSb", "sb", "sb.c", "Sb", "AndThenOr8", "SbAndThenOr8"),
+                              ("PcieInit", "pcie", "pcie.c", "Cfg", "AndThenOr8", "PcieAndThenOr8")]
+        ix.fn_info["BuildSb"]["vars"] = {"Sb": "REG_ACCESS"}
+        ix.fn_info["PcieInit"]["vars"] = {"Cfg": "REG_ACCESS"}
+        ix.build_providers()
+        ix.pending_members = [("Hda", "audio", "audio.c", {"member": "Write", "receiver": "PciIo->Pci", "line": 3,
+                                                           "args": [], "op": "."}),
+                              ("DciEn", "dci", "dci.c", {"member": "AndThenOr8", "receiver": "Acc", "line": 3,
+                                                         "args": [], "op": "->"})]
+        edges = []
+        ix.edge = lambda src, dst, kind, conf, *a: edges.append((src, dst, conf))
+        ix.unresolved = lambda *a: None
+        ix.snippet = lambda *a: ""
+        ix.console_setters = {}
+        ix.progress = lambda *a: None
+        ix.stage_members()
+        self.assertNotIn("ShimWrite", {d for s, d, c in edges if s == "Hda"})
+        self.assertEqual({d for s, d, c in edges if s == "DciEn"}, {"SbAndThenOr8"})
 
     def test_conditional_duplicate_and_comment_table_names(self):
         ix = Indexer.__new__(Indexer)
@@ -1052,8 +1116,59 @@ class MemberResolutionTests(unittest.TestCase):
         call = {"line": 4}
         self.assertEqual(ix.guid_field_guard("Id", "d.c", call, ["DiskInfo"], {"SdInquiry", "ScsiInquiry", "Other"}),
                          {"ScsiInquiry", "Other"})
+        # F4: an earlier `if` of the same chain does not widen the guard of the branch the call is in.
+        ix.raw_lines["e.c"] = ["VOID Desc (VOID) {",
+                               "  if (CompareGuid (&DiskInfo->Interface, &gEfiDiskInfoIdeInterfaceGuid) ||",
+                               "      CompareGuid (&DiskInfo->Interface, &gEfiDiskInfoAhciInterfaceGuid)) {",
+                               "    DiskInfo->Identify (DiskInfo, B, &S);",
+                               "  } else if (CompareGuid (&DiskInfo->Interface, &gEfiDiskInfoScsiInterfaceGuid)) {",
+                               "    DiskInfo->Inquiry (DiskInfo, B, &S);", "  }", "}"]
+        ix.fn_info["Desc"] = {"module": "u", "file": "e.c", "line": 1, "end": 8}
+        ix.fn_consts["AtaInquiry"] = {"Interface": "EFI_DISK_INFO_AHCI_INTERFACE_GUID"}
+        self.assertEqual(ix.guid_field_guard("Desc", "e.c", {"line": 6}, ["DiskInfo"], {"AtaInquiry", "ScsiInquiry"}),
+                         {"ScsiInquiry"})
         self.assertEqual(indexer_mod.guid_key("gEfiDiskInfoScsiInterfaceGuid"),
                          indexer_mod.guid_key("EFI_DISK_INFO_SCSI_INTERFACE_GUID"))
+
+    def test_always_true_wrapper_guard_prunes_the_rest(self):
+        # F5: `if (IsSkuB ()) return ...;` with IsSkuB() only returning a FixedPcd built as TRUE: the rest of
+        # the body never runs (its calls, table uses and strings go too).
+        lib = "BOOLEAN IsSkuB (VOID)\n{\n  return FixedPcdGetBool (PcdSkuB);\n}\n"
+        drv = ("EFI_STATUS Init (VOID)\n{\n  if (IsSkuB ()) {\n    return EFI_UNSUPPORTED;\n  }\n"
+               "  DEBUG ((DEBUG_INFO, \"init\\n\"));\n  Program (&mTable);\n  return EFI_SUCCESS;\n}\n")
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.raw_lines = {"lib.c": lib.splitlines(), "drv.c": drv.splitlines()}
+        ix.fn_info = {}
+        for file, mod, text in (("lib.c", "skulib", lib), ("drv.c", "drv", drv)):
+            for f in cscan.scan(text)["functions"]:
+                ix.fn_info[f["name"]] = {**f, "module": mod, "file": file}
+        ix.modules = {"drv": {"libIds": ["skulib"], "known": {"pcd": {"PcdSkuB": 1}}},
+                      "skulib": {"libIds": [], "known": None}}
+        self.assertIn("IsSkuB", ix.const_wrappers())
+        ix.fold_const_guards()
+        init = ix.fn_info["Init"]
+        self.assertEqual(init["liveTo"], 5)
+        self.assertEqual([c["name"] for c in init["calls"]], ["IsSkuB"])
+        self.assertNotIn("mTable", init["idents"])
+        self.assertEqual(init["strings"], [])
+        # Built as FALSE: nothing is pruned.
+        for f in cscan.scan(drv)["functions"]:
+            ix.fn_info[f["name"]] = {**f, "module": "drv", "file": "drv.c"}
+        ix.modules["drv"]["known"] = {"pcd": {"PcdSkuB": 0}}
+        ix.fold_const_guards()
+        self.assertNotIn("liveTo", ix.fn_info["Init"])
+        self.assertIn("Program", [c["name"] for c in ix.fn_info["Init"]["calls"]])
+
+    def test_debug_code_follows_the_property_mask(self):
+        text = ("VOID F (VOID)\n{\n  DEBUG_CODE (\n    Dump (&mA);\n  );\n"
+                "  DEBUG_CODE_BEGIN ();\n  Dump2 ();\n  DEBUG_CODE_END ();\n  Work ();\n}\n")
+        names = lambda known: [c["name"] for c in cscan.scan(text, known)["functions"][0]["calls"]]
+        # DEBUG_PROPERTY_DEBUG_CODE_ENABLED is 0x04: 0x0f keeps the blocks, 0x03 drops them.
+        self.assertIn("Dump", names({"pcd": {"PcdDebugPropertyMask": "0x0f"}, "undefined": set()}))
+        self.assertEqual(names({"pcd": {"PcdDebugPropertyMask": "0x03"}, "undefined": set()}), ["Work"])
+        self.assertEqual(names({"pcd": {}, "defined": {"MDEPKG_NDEBUG"}, "undefined": set()}), ["Work"])
+        self.assertIn("Dump2", names(None))
 
     def test_console_handle_copied_to_a_local(self):
         # #65: `Handle = gST->ConsoleInHandle;  HandleProtocol (Handle, &Guid, &If)` binds If to the splitter.
@@ -1474,6 +1589,46 @@ class WebTests(Base):
         self.assertEqual(next(item for item in rows if item["n"] == 5)["module"], cpu["module"])
         body = json.dumps({"platform": "PlatformA", "text": log, "first": 0}).encode()
         self.assertEqual(self.request("POST", "/api/logmap", body=body, headers=headers)[0], 400)
+
+    def test_open_source_in_editor_or_file_manager(self):
+        from code_flow import web
+        node = self.flow.lookup("InitializeCpu")["id"]
+        path, line = self.flow.source_path(node)
+        self.assertTrue(str(path).replace("\\", "/").endswith("PlatformA/CpuDxe/CpuDxe.c"))
+        with self.assertRaises(ToolError):
+            self.flow.source_path(file="../outside.c")
+        with mock.patch.object(web.subprocess, "Popen") as popen, mock.patch.object(web.shutil, "which", return_value="code"), \
+                mock.patch.dict(web.os.environ, {"CODE_FLOW_EDITOR": ""}):
+            self.assertEqual(web.open_local(path, line, "code")["line"], line)
+            self.assertEqual(popen.call_args[0][0], ["code", "-g", f"{path}:{line}"])
+            web.open_local(path, line, "explorer")
+            self.assertEqual(popen.call_count, 2)
+            with self.assertRaises(ToolError):
+                web.open_local(Path("C:/a&b/x.c"), 1, "code")
+        # The page's route answers too (a node that is not in the build set is refused).
+        body = json.dumps({"platform": "PlatformA", "file": "../outside.c", "with": "explorer"}).encode()
+        status, _ = self.request("POST", "/api/open", body=body,
+                                 headers={"Content-Type": "application/json", "X-Toolbox-Request": "1"})
+        self.assertIn(status, (400, 404))
+
+    def test_analyze_log_summarises_a_whole_file(self):
+        log = ("Loading PEIM at 0x00FF000000 EntryPoint=0x00FF001000 PlatPei.efi\n" + "noise line\n" * 300 +
+               "PlatPei end of PEI\nLoading driver at 0x7E000000 EntryPoint=0x7E001000 CpuDxe.efi\n"
+               "Status = Device Error while probing\n"
+               "ASSERT [CpuDxe] d:\\work\\PlatformA\\CpuDxe\\CpuMemory.c(37): Manager != NULL\n"
+               "[12.5] CPU arch InitializeCpu type 3\nlast words\n")
+        path = Path(self.tmp.name) / "boot.log"
+        path.write_text(log, encoding="utf-8")
+        r = self.flow.analyze_log(str(path), tail=3)
+        self.assertEqual(r["total"], 307)
+        self.assertEqual(r["stopped"]["lastLine"]["text"], "last words")
+        self.assertEqual(r["stopped"]["lastMapped"]["function"], "InitializeCpu")
+        self.assertEqual(r["stopped"]["lastLoaded"]["loads"], "CpuDxe")
+        self.assertEqual((r["asserts"][0]["function"], r["asserts"][0]["expr"]), ("UseMemoryManager", "Manager != NULL"))
+        self.assertEqual([p["n"] for p in r["problems"]], [304, 305])
+        self.assertEqual([t["n"] for t in r["tail"]], [305, 306, 307])
+        self.assertEqual(self.flow.analyze_log(text=log, around=302, window=1)["around"][1]["function"],
+                         "PlatEndOfPeiCallback")
 
     def test_children_pages_cross_relationship_groups_without_skipping(self):
         node = self.flow.lookup("gEfiCpuArchProtocolGuid")["id"]

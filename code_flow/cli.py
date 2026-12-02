@@ -55,6 +55,12 @@ def parser():
                                  help="Show which function printed each line of a DEBUG boot log")
     maplog.add_argument("--platform", required=True)
     maplog.add_argument("file", type=Path)
+    alog = commands.add_parser("analyze-log", parents=[common],
+                               help="Summarise a DEBUG boot log of any size: where it stopped, ASSERTs, errors, tail")
+    alog.add_argument("--platform", required=True)
+    alog.add_argument("--tail", type=int, default=40)
+    alog.add_argument("--around", type=int)
+    alog.add_argument("file", type=Path)
     query = commands.add_parser("query", parents=[common], help="Run a query (same as the MCP tools)")
     query.add_argument("tool", choices=QUERY_TOOLS)
     query.add_argument("--platform", required=True)
@@ -136,6 +142,13 @@ def execute(args):
         flow = Flow(data, args.platform)
         try:
             return flow.map_log(read_text(args.file))
+        finally:
+            flow.close()
+    if command == "analyze-log":
+        from code_flow.query import Flow
+        flow = Flow(data, args.platform)
+        try:
+            return flow.analyze_log(str(args.file), tail=args.tail, around=args.around)
         finally:
             flow.close()
     if command == "query":

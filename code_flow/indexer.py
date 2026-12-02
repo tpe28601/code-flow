@@ -56,6 +56,7 @@ def toolchain_families(platform):
 
 CPU_MACROS = {"X64": "MDE_CPU_X64", "IA32": "MDE_CPU_IA32", "AARCH64": "MDE_CPU_AARCH64", "ARM": "MDE_CPU_ARM",
               "RISCV64": "MDE_CPU_RISCV64", "LOONGARCH64": "MDE_CPU_LOONGARCH64", "EBC": "MDE_CPU_EBC"}
+PCD_GETTER = re.compile(r"(?:Fixed|Feature|Patch)?PcdGet(?:Bool|8|16|32|64)?")
 PCD_VALUE = re.compile(r"^\s*#\s*define\s+_PCD_VALUE_(\w+)\s+(.+?)\s*$", re.M)
 
 
@@ -588,15 +589,29 @@ class Indexer:
             by_guid.setdefault(guid, (index, fv))
             if name:
                 by_name.setdefault(name.lower(), (index, fv))
+        # FVs the report lists outside the FD regions (`fvsOutside`) are not dispatched on this platform
+        # (decision of 0.4.6): their modules are dropped like any other module missing from the image.
+        outside_names = {name.lower() for _, name in report["outside"].values() if name}
         drivers = [rec for rec in self.modules.values() if not rec["info"]["libraryClass"]]
-        place = {}
+        claimed = {(rec["info"].get("guid") or "").upper() for rec in drivers} & set(by_guid)
+        place, skipped = {}, []
         for rec in drivers:
             guid = (rec["info"].get("guid") or "").upper()
             hit = by_guid.get(guid) if guid else None
-            if hit is None and not guid:
-                hit = by_name.get(rec["info"]["name"].lower())
+            if hit is None:
+                # No GUID, or one the build rewrote (#78): the name decides, unless that image file is
+                # already some other module's by GUID.
+                named = by_name.get(rec["info"]["name"].lower())
+                owner = next((g for _, g, n in report["files"] if n.lower() == rec["info"]["name"].lower()), None)
+                if named is not None and owner not in claimed:
+                    hit = named
+                    if guid:
+                        self.stats["image.guid_mismatch_name_matched"] += 1
             if hit is not None:
                 place[rec["id"]] = hit
+            elif guid in report["outside"] or rec["info"]["name"].lower() in outside_names:
+                skipped.append(rec["info"]["name"])
+                self.stats["image.outside_skipped"] += 1
         self.stats["image.files"] = len(report["files"])
         self.stats["image.modules_in_image"] = len(place)
         if len(place) * 3 < len(drivers):
@@ -606,11 +621,13 @@ class Indexer:
         for rec in dropped:
             del self.modules[rec["id"]]
         self.stats["image.modules_not_in_image"] = len(dropped)
+        if skipped:
+            self.warnings.append(f"其中 {len(skipped)} 個在映像報告的 fvsOutside（FD 範圍外，不會派發）："
+                                 + "、".join(sorted(skipped)[:20]) + ("…" if len(skipped) > 20 else ""))
         if dropped:
-            outside = sum(1 for rec in dropped if (rec["info"].get("guid") or "").upper() in report["outside"])
             names = sorted(rec["info"]["name"] for rec in dropped)
-            self.warnings.append(f"有建置但不在映像裡的模組 {len(dropped)} 個（其中 {outside} 個在映像外另外打包），"
-                                 "不列入索引：" + "、".join(names[:20]) + ("…" if len(names) > 20 else ""))
+            self.warnings.append(f"有建置但不在映像裡的模組 {len(dropped)} 個，不列入索引："
+                                 + "、".join(names[:20]) + ("…" if len(names) > 20 else ""))
         parents = dict(report["fvs"])
         self.image = {"place": place, "parents": parents, "path": str(path)}
         return True
@@ -1200,6 +1217,8 @@ class Indexer:
             self.stats["scan.prune_restored"] += 1
         if result.get("deadGuards"):
             self.stats["scan.dead_after_guard"] += result["deadGuards"]
+        if result.get("debugCodeDropped"):
+            self.stats["scan.debug_code_dropped"] += 1
         self.structs.update({k: v for k, v in result["structs"].items() if k not in self.structs})
         self.aliases.update({k: v for k, v in result["aliases"].items() if k not in self.aliases})
         self.member_types.update({k: v for k, v in result.get("memberTypes", {}).items() if k not in self.member_types})
@@ -1214,11 +1233,18 @@ class Indexer:
             for k, v in fields.items():
                 self.class_fields[cls].setdefault(k, v)
         self.add_tables(result, file, rec)
+        renames = result.get("renames") or {}
         for fn in result["functions"]:
+            if fn["name"] in renames:
+                # `#define proc_c proc` then `int proc_c (...)`: the linked symbol is `proc` (#79).
+                fn = {**fn, "name": renames[fn["name"]], "writtenAs": fn["name"]}
+                self.stats["functions.macro_renamed"] += 1
             base = f"fn:{rec['id'][4:]}#{fn['name']}"
             fid = base if base not in self.fn_info else f"{base}~{Path(file).stem}"
             self.fn_info[fid] = {**fn, "file": file, "module": rec["id"]}
             self.funcs[rec["id"]][fn["name"]].append(fid)
+            if fn.get("writtenAs"):
+                self.funcs[rec["id"]][fn["writtenAs"]].append(fid)
             if "::" in fn["name"]:   # C++: `Method(...)` inside the class and `obj->Method` find it too
                 self.funcs[rec["id"]][fn["name"].rsplit("::", 1)[-1]].append(fid)
             self.node(fid, "function", fn["name"], phase=rec.get("phase", ""), module=rec["id"],
@@ -1317,6 +1343,7 @@ class Indexer:
         self.param_args = defaultdict(list)                      # callee name -> [(caller fn id, index, arg text)]
         self.console_setters = defaultdict(int)                  # module -> `gST->ConOut = ...` count
         self.console_vars = defaultdict(set)                     # module -> vars bound on gST->Console*Handle
+        self.fold_const_guards()
         self.entry_edges()
         linked = {lib for rec in self.modules.values() for lib in rec["libIds"]}
         for fid, fn in list(self.fn_info.items()):
@@ -1428,9 +1455,73 @@ class Indexer:
                 return found
         return []
 
+    def const_wrappers(self):
+        """name -> expression for functions that only `return` a build-time PCD expression
+        (`BOOLEAN IsSkuB (VOID) { return FixedPcdGetBool (PcdSkuB); }`)."""
+        out = {}
+        for fid, fn in self.fn_info.items():
+            if fn.get("memberCalls") or fn.get("params") or not fn.get("line") or (fn.get("end") or 0) - fn["line"] > 12:
+                continue
+            if not fn.get("calls") or any(not PCD_GETTER.fullmatch(c["name"]) for c in fn["calls"]):
+                continue
+            body = "\n".join(self.raw_lines.get(fn["file"], [])[fn["line"] - 1:fn["end"]])
+            body = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", " ", body, flags=re.S))
+            m = re.search(r"\{\s*return\s+([^;{}]+);\s*\}\s*$", body)
+            if m and cscan.PCD_CALL.search(m[1]):
+                out.setdefault(fn["name"], set()).add((fn["module"], " ".join(m[1].split())))
+        return out
+
+    def fold_const_guards(self):
+        """`if (IsSkuB ()) return EFI_UNSUPPORTED;` at the top of a body with IsSkuB() only returning a
+        FixedPcd the module builds as TRUE: nothing after it runs. Calls, assigns and table uses after that
+        line are dropped (the same as an always-true macro guard)."""
+        wrappers = self.const_wrappers()
+        if not wrappers:
+            return
+        call = re.compile(r"\b(" + "|".join(map(re.escape, wrappers)) + r")\s*\(\s*(?:VOID\s*)?\)")
+        for fid, fn in self.fn_info.items():
+            if fn.get("liveTo") or not any(c["name"] in wrappers for c in fn.get("calls") or ()):
+                continue
+            module = fn["module"]
+            rec = self.modules.get(module) or {}
+            known = rec.get("known")
+            if not known:
+                continue
+            scope = {module, *rec.get("libIds", ())}
+
+            def expr(m):
+                found = {e for mod, e in wrappers[m[1]] if mod in scope}
+                return f"({next(iter(found))})" if len(found) == 1 else m[0]
+            lines = self.raw_lines.get(fn["file"], [])[fn["line"] - 1:fn.get("end") or fn["line"]]
+            body = "\n".join(lines)
+            body = re.sub(r"/\*.*?\*/", lambda m: "\n" * m[0].count("\n"), body, flags=re.S)
+            body = re.sub(r"//[^\n]*", "", body)
+            # Line by line, so the line numbers of the body stay put.
+            body = "\n".join(call.sub(expr, l) for l in body.split("\n"))
+            start = body.find("{")
+            if start < 0:
+                continue
+            dead = cscan.dead_after_guard(body[start:], start, known)
+            if dead is None:
+                continue
+            cut = fn["line"] + body.count("\n", 0, len(body[:dead].rstrip()))   # the guard's last line
+            fn["liveTo"] = cut
+            for key in ("calls", "memberCalls", "assigns"):
+                fn[key] = [c for c in fn.get(key) or () if c.get("line", 0) <= cut]
+            live = "\n".join(lines[:cut - fn["line"] + 1])
+            names = set(IDENT_RE.findall(live))
+            fn["idents"] = sorted(n for n in fn.get("idents") or () if n in names)
+            fn["ptrAssigns"] = [a for a in fn.get("ptrAssigns") or () if a.get("value") in names]
+            if any(s[0] > cut for s in fn.get("strings") or ()):
+                fn["strings"] = [s for s in fn["strings"] if s[0] <= cut]
+                if getattr(self, "conn", None):
+                    self.conn.execute("DELETE FROM strings WHERE node=? AND line>?", (fid, cut))
+            self.stats["calls.const_guard_pruned"] += 1
+
     def table_refs(self, fid, fn, module, file):
         """`uses_table`: a function that names a data table (`&mPpiList`, `mCmds[i]`, `Loop (mTable)`)."""
-        body = "\n".join(self.raw_lines.get(file, [])[fn["line"] - 1:fn.get("end") or fn["line"]])
+        last = fn.get("liveTo") or fn.get("end") or fn["line"]
+        body = "\n".join(self.raw_lines.get(file, [])[fn["line"] - 1:last])
         # Names in comments or strings are not uses (`/* the unused bits */`).
         code = re.sub(r"/\*.*?\*/", lambda m: "\n" * m[0].count("\n"), body, flags=re.S)
         code = re.sub(r"//[^\n]*", "", code)
@@ -1925,6 +2016,12 @@ class Indexer:
             found = kept
             if not found:
                 return set(), False
+        # A library's own global that it never installs or hands out (`Xhc->PciIo = &mXhciPciIo;` inside
+        # the library) only serves that library: callers elsewhere hold someone else's object (F2a).
+        public = [f for f in found if not self.private_lib_instance(f[0], self.fn_info[fid]["module"])]
+        if public and len(public) < len(found):
+            self.stats["members.private_lib_instance_dropped"] += len(found) - len(public)
+            found = public
         best = max(f[2] for f in found)
         if best >= 6:
             found = [f for f in found if f[2] * 3 >= best]
@@ -1934,6 +2031,16 @@ class Indexer:
         if local:
             return self.prefer(fid, local, ctx), True
         return self.same_phase(fid, self.prefer(fid, found, ctx)), False
+
+    def private_lib_instance(self, p, caller_module):
+        """p fills a global of a library that never installs or hands it out, and the caller is not in that
+        library (or the module that links it)."""
+        if not hasattr(self, "_out_vars"):
+            self._out_vars = {mv for insts in self.instances.values() for mv in insts} | set(getattr(self, "handed_vars", ()))
+        rec = self.modules.get(p["module"]) or {}
+        return bool(rec.get("isLib") and p["module"] not in {caller_module, *self.modules[caller_module]["libIds"]}
+                    and (p["module"], p["root"]) not in self._out_vars
+                    and self.globals.get(p["module"], {}).get(p["root"]))
 
     def usable(self, p):
         """A protocol (or a part of one) embedded in a private struct (`Dev->Access.PciIo.Pci.Read = ...`) is
@@ -2231,7 +2338,11 @@ class Indexer:
                 recv_type = self.chain_type(self.fn_info[fid], file, receiver)
                 fn = self.fn_info[fid]
                 cpp = fn["file"].lower().endswith(CPP_EXT) or "::" in fn["name"]
-                shims, sure = self.own_instance_shims(fid, module, file, chain, receiver, member, scope)
+                built = self.builder_impls(fid, module, chain, member)
+                shims, sure = (built, True) if built else \
+                    self.own_instance_shims(fid, module, file, chain, receiver, member, scope)
+                if built:
+                    self.stats["members.builder_assigned"] += 1
                 if shims:
                     impls, confidence = shims, "rule" if sure else "guess"
                     self.stats["members.own_instance_shim"] += 1
@@ -2245,6 +2356,8 @@ class Indexer:
                     confidence, kind = "rule", "calls"
                 elif recv_type:
                     impls, confidence = self.typed_impls(fid, recv_type, (member,), chain)
+                    if not impls and self.console_receiver(fid, module, chain, scope):
+                        impls, confidence = self.console_impls(member), "rule"
                     if not impls:
                         self.unresolved(file, call["line"], f"{call['receiver']}->{member}",
                                         "member_type_mismatch" if self.fp_assigns.get(member) else "member_call")
@@ -2280,11 +2393,16 @@ class Indexer:
                     self.stats["members.virtual_handle_filtered"] += 1
             if impls:
                 impls = self.guid_field_guard(fid, file, call, chain, impls)
-            if impls and self.console_receiver(fid, module, chain, scope):
+            if (impls or bound is None) and self.console_receiver(fid, module, chain, scope):
                 # gST->ConOut / ConIn / StdErr (or a protocol opened on gST->Console*Handle) is the console
                 # splitter's aggregate on its virtual handle: only the splitter's own functions are called here.
                 splitter = {f for f in impls if self.fn_info[f]["module"] in self.console_modules()}
                 if self.console_modules():
+                    if not splitter:
+                        # The guess never reached the splitter (#65): take the splitter's own `member` directly.
+                        splitter = self.console_impls(member)
+                        if splitter:
+                            self.stats["members.console_splitter_direct"] += 1
                     impls, confidence = splitter, "rule" if splitter else confidence
                     self.stats["members.console_splitter"] += 1
             if not impls:
@@ -2315,15 +2433,71 @@ class Indexer:
             t = self.chain_type(fn, file, "->".join(chain[:k + 1]))
             if not t:
                 continue
-            found, sure = set(), True
+            found, sure, elsewhere = set(), True, False
             for p in self.providers_by_type.get(self.struct_key(t), ()):
                 f = p["paths"].get(path)
-                if f and not p["hook"] and p["module"] in linked and f not in stubs:
+                if not f or p["hook"] or f in stubs or self.private_lib_instance(p, module):
+                    continue
+                if p["module"] in linked:
                     found.add(f)
                     sure = sure and p["module"] in scope
+                else:
+                    elsewhere = True
+            if found and elsewhere and self.top_iface(self.struct_key(t)) and k < len(chain) - 1:
+                # Reached through a public interface (`PciIo->Pci.Write`) that real drivers implement too:
+                # the caller may hold one of theirs (a parameter, a located protocol), so a shim that some
+                # linked code builds proves nothing (Round-11 F2a). Only the code's own global decides.
+                continue
             if found:
                 return found, sure
         return set(), False
+
+    def builder_impls(self, fid, module, chain, member):
+        """`DciEnClkReq (Access)` with `Access->AndThenOr8 (...)` inside: the callers pass an object that a
+        builder they called filled (`BuildSidebandAccess (..., &Sb);  DciEnClkReq (&Sb.Access);`), and that
+        builder set `.AndThenOr8 = SidebandAndThenOr8`: that function, not a same-named member of another
+        structure (Round-11 F2b). Also when the object is a local of this very function."""
+        if not chain or not chain[0]:
+            return set()
+        if not hasattr(self, "_assigns_by_fn"):
+            self._assigns_by_fn = defaultdict(set)
+            for afid, _, _, _, amember, impl in self.member_assigns:
+                self._assigns_by_fn[(afid, amember)].add(impl)
+            self._callers = defaultdict(list)
+            for cfid, cfn in self.fn_info.items():
+                for call in cfn.get("calls") or ():
+                    self._callers[call["name"]].append((cfid, call))
+            self._fids_by_name = defaultdict(list)
+            for nfid, info in self.fn_info.items():
+                self._fids_by_name[info.get("name")].append(nfid)
+        fn = self.fn_info[fid]
+        root, params = chain[0], fn.get("params") or []
+        sources = []
+        if root in params:
+            idx = params.index(root)
+            for cfid, call in self._callers.get(fn["name"], ())[:20]:
+                if idx < len(call["args"]):
+                    names = IDENT_RE.findall(CAST_PREFIX.sub("", call["args"][idx]))
+                    if names:
+                        sources.append((cfid, names[0]))
+        elif root in (fn.get("vars") or {}):
+            sources.append((fid, root))
+        found = set()
+        for cfid, var in sources:
+            ctx = self.fn_info[cfid]
+            wanted = {var}
+            for table in ("varAliases", "varCopies", "varAssigns"):
+                src = (ctx.get(table) or {}).get(var)
+                if src:
+                    wanted.update(IDENT_RE.findall(src)[:1])
+            linked = self.co_linked(ctx["module"])
+            for call in ctx.get("calls") or ():
+                if call["name"] == fn["name"] or not any(set(IDENT_RE.findall(a)) & wanted for a in call["args"]):
+                    continue
+                for bfid in self._fids_by_name.get(call["name"], ()):
+                    if self.fn_info[bfid]["module"] in linked:
+                        found |= self._assigns_by_fn.get((bfid, member), set())
+        return found
 
     def co_linked(self, module):
         """The module, its libraries, and for a library: every driver linking it and their libraries."""
@@ -2396,9 +2570,25 @@ class Indexer:
         if not root:
             return impls
         wanted = defaultdict(set)
+        text = "\n".join(lines)
+        # Only the `if` / `else if` whose block holds the call counts: in `if (Ide || Ahci) {...} else if
+        # (Scsi || Ufs) { Inquiry }` the first branch's GUIDs say nothing about the second (#75, F4).
+        call_at = len(text) - len(lines[-1]) if lines else 0
+        inner = None
+        for m in re.finditer(r"\bif\s*\(", text):
+            close = cscan.match_brace(text, m.end() - 1, "(", ")")
+            brace = re.match(r"\s*\{", text[close + 1:]) if close > m.end() else None
+            if not brace:
+                continue
+            start = close + 1 + brace.end() - 1
+            end = cscan.match_brace(text, start)
+            if start < call_at and (end <= start or end > call_at):
+                inner = text[m.end():close]
+        if inner is not None and "CompareGuid" in inner:
+            text = inner
         guard = re.compile(rf"CompareGuid\s*\(\s*\(?\s*&?\s*\(?\s*{root}\s*(?:->|\.)\s*(\w+)\s*\)?\s*,\s*(?:\([^()]*\)\s*)?&?\s*(\w+)"
                            rf"|CompareGuid\s*\(\s*(?:\([^()]*\)\s*)?&?\s*(\w+)\s*,\s*\(?\s*&?\s*\(?\s*{root}\s*(?:->|\.)\s*(\w+)")
-        for m in guard.finditer("\n".join(lines)):
+        for m in guard.finditer(text):
             field, guid = (m[1], m[2]) if m[1] else (m[4], m[3])
             wanted[field].add(guid_key(guid))
         if not wanted:
@@ -2433,6 +2623,15 @@ class Indexer:
             top = max(setters.values(), default=0)
             self._console_modules = {m for m, c in setters.items() if c * 2 >= top and c >= 2}
         return self._console_modules
+
+    def console_impls(self, member):
+        """The console splitter's own function for `member`: from its protocol templates
+        (`{ ..., ConSplitterTextOutOutputString, ... }`) or `X->member = Fn;` in its code."""
+        mods = self.console_modules()
+        found = {fn for p in self.providers.values() if p["module"] in mods
+                 for path, fn in p["paths"].items() if path and path[-1] == member}
+        found |= {t for m, _, t, *_ in self.fp_assigns.get(member, ()) if m in mods}
+        return found
 
     def console_receiver(self, fid, module, chain, scope):
         if not chain or not getattr(self, "console_setters", None):

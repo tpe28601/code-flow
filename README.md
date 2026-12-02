@@ -3,7 +3,8 @@
 把一個 BIOS（EDK2）平台**實際建置**的程式，整理成一份開機流程資料庫（SQLite），提供：
 
 - **網頁流程圖**：沿著 SEC → PEI → DXE → BDS 展開模組、函式、Protocol／PPI 和 Event callback。「SMM 模式」可另外查看系統管理模式的模組和 SMI handler。單擊選取，雙擊（或 Enter）展開下游；細節面板（空白鍵）固定有「展開下游／展開上游／展開上下游一層」三個按鈕，在原位展開、原位收合，另有關係清單、無法解析的呼叫。階段列是「跳到階段」：在目前畫布上跳過去，要只看該階段按「只看 DXE」。搜尋結果點一下就加入畫布並接上相關節點（已在畫布上的顯示「定位」），只想看細節按「預覽」。網址會帶目前畫面，可以直接貼給同事；畫布上的操作都可用「復原」還原。
-- **Log 播放器**：網頁上按「Log」貼上或開啟 DEBUG 序列埠 log，每一行會對回印出它的函式（檔案:行號），用 ↑／↓ 逐行切換，畫布同步標出目前跑到哪、從開機階段一路走到這裡的路徑；有 ASSERT 時直接跳到那一行。
+- **Log 播放器**：網頁上按「Log」貼上或開啟 DEBUG 序列埠 log，每一行會對回印出它的函式（檔案:行號），用 ↑／↓ 逐行切換，或按「▶ 自動」（空白鍵）一行行自己往下跑，遇到 ASSERT 停下；畫布同步標出目前跑到哪、從開機階段一路走到這裡的路徑。載入後先停在最後一個 ASSERT，沒有就停在最後一行有對到的地方。
+- **開檔**：函式節點的細節面板有「以 Code 開啟」（跳到該行）和「在檔案總管顯示」。
 - **MCP server**：給 OpenCode 等 code agent 查詢，依問題單找到正確的 code，不會跑到其他平台的副本。
 - **CLI**：建索引、查詢、匯入開機 log、把 log 對回程式碼。
 
@@ -59,7 +60,16 @@ Run-CLI.bat import-bootlog --platform PlatformA C:\logs\boot.log
 Run-CLI.bat map-log --platform PlatformA C:\logs\boot.log
 ```
 
-大份 log（數 MB、數十萬行）網頁會分段比對並顯示進度；單次上限 24 MB、30 萬行。比對方式：索引裡的 debug 字串轉成比對規則（`%a %r %x %d` 等換成萬用字元），同一段文字出現在好幾處時，依當時正在載入的模組（`Loading driver X.efi`）、行裡的函式名稱來判斷，其他可能列為候選。需要 DEBUG build 的 log；沒有印字的位置（例如當機前最後一段）只能停在最後一行有對到的地方。
+想知道一份 log 有沒有問題、停在哪裡（給人看或給 agent 用），用摘要：
+
+```bat
+Run-CLI.bat analyze-log --platform PlatformA C:\logs\boot.log
+Run-CLI.bat analyze-log --platform PlatformA --around 120345 C:\logs\boot.log
+```
+
+會列出：最後一行有對到的函式與當時的模組／階段、所有 ASSERT、疑似錯誤的行（ERROR、失敗、例外、EFI 錯誤碼等）、最後載入的幾個模組，以及結尾幾十行各自對到的函式；`--around N` 另外列出第 N 行前後。
+
+網頁的 log 面板最大 256 MB，會分段比對並顯示進度（每段 30 萬行），一百萬行左右約半分鐘。`map-log` 會把**每一行**的結果都印出來，只適合幾萬行以內；大份 log 請用 `analyze-log`（或 MCP 的 `analyze_log`），它讀完整份但只回傳摘要。比對時間大致跟「有對到的行數」成正比。比對方式：索引裡的 debug 字串轉成比對規則（`%a %r %x %d` 等換成萬用字元），同一段文字出現在好幾處時，依當時正在載入的模組（`Loading driver X.efi`）、行裡的函式名稱來判斷，其他可能列為候選。需要 DEBUG build 的 log；沒有印字的位置（例如當機前最後一段）只能停在最後一行有對到的地方。
 
 ## 接到 OpenCode（MCP）
 
@@ -91,6 +101,8 @@ opencode mcp add --global
 
 搭配一份 code-flow skill（放到 `.opencode/skills/code-flow/`），讓 agent 依問題單照固定順序查：`find_entry` → `callers`／`callees`／`protocol_flow` → `read_code`。
 
+要 agent 自己看 log：給它 log 的完整路徑，請它先呼叫 `analyze_log`（例如「用 code-flow 的 analyze_log 看 C:\logs\fail.log，說明停在哪、可能原因，並用 read_code／callers 確認相關程式」）。它會拿到摘要，再用 `read_code`、`callers`、`trace` 追程式碼；需要某一段細節時用 `around` 指定行號。
+
 ### MCP 工具
 
 | tool | 作用 |
@@ -103,7 +115,8 @@ opencode mcp add --global
 | `trace` | 兩個函式之間的路徑 |
 | `boot_position` | 模組在 dispatch 順序的位置 |
 | `read_code` | 讀建置集內的原始碼（一次最多 200 行） |
-| `map_log` | 貼一段 DEBUG log，回傳每一行是哪個函式、哪一行印的（含候選與是否確定） |
+| `analyze_log` | 給 log 檔路徑（或貼一段），回傳摘要：停在哪個函式／模組／階段、ASSERT、疑似錯誤的行、最後載入的模組、結尾幾行各自對到的函式；`around` 可看指定行前後。看 log 先用這個 |
+| `map_log` | 貼一段 DEBUG log，回傳每一行是哪個函式、哪一行印的（含候選與是否確定）；只適合短的片段 |
 | `index_stats` | 索引統計、無法解析項目、警告 |
 
 ## 連線的信心等級
@@ -117,19 +130,23 @@ opencode mcp add --global
 ## 規則與限制
 
 - EDK2 標準規則在 `rules/edk2.json`。公司或專案自己的註冊 API 放本機規則檔，不要改 repo：`%LOCALAPPDATA%\DevToolbox\code-flow\rules\*.json`（所有平台）或 `platforms\<名稱>\rules.json`（單一平台），格式同 `edk2.json` 的 `calls`。同名規則以本機的為準，`stats` 的 `rules` 會列出用到哪些檔案。
-- C 掃描器不是編譯器：`#if 0`、`MDE_CPU_*`（依模組 arch）、`FixedPcdGet*`（依 AutoGen.h）和專案巨集（依每個 .c 實際 include 到的標頭，含覆寫標頭的搜尋順序；只有 `//#define` 或整個專案都沒定義的視為未定義；標頭用 include guard 去重、`#include MACRO` 會展開；有 build Makefile 時依它的 `INC` 順序找標頭（`$(WORKSPACE)` 用 repo 根目錄，找不到的再試 PACKAGES_PATH）；`#define A B` 會代入 B 的值；`.h` 本身當來源時不當成封閉世界，判斷不了的兩邊都收）。`#if` 裡的 `#include` 會先依已看到的定義判斷要不要收；主機 OS 巨集（`__unix__` 等）視為未定義。函式最外層必定成立的 `if (...) return;`（依 FixedAtBuild PCD 與巨集算得出來）之後的程式當成死碼判斷得出來的分支只收會編譯的那邊，其他條件編譯兩邊都收；被剪分支裡落單的括號會補回去，避免檔案失去平衡。巨集展開出來的呼叫看不到。
+- C 掃描器不是編譯器：`#if 0`、`MDE_CPU_*`（依模組 arch）、`FixedPcdGet*`（依 AutoGen.h）和專案巨集（依每個 .c 實際 include 到的標頭，含覆寫標頭的搜尋順序；只有 `//#define` 或整個專案都沒定義的視為未定義；標頭用 include guard 去重、`#include MACRO` 會展開；有 build Makefile 時依它的 `INC` 順序找標頭（`$(WORKSPACE)` 用 repo 根目錄，找不到的再試 PACKAGES_PATH）；`#define A B` 會代入 B 的值；`.h` 本身當來源時不當成封閉世界，判斷不了的兩邊都收）。`#if` 裡的 `#include` 會先依已看到的定義判斷要不要收；主機 OS 巨集（`__unix__` 等）視為未定義。函式最外層必定成立的 `if (...) return;`（依 FixedAtBuild PCD 與巨集算得出來，條件也可以是「只 `return FixedPcdGet*(...)` 的小函式」）之後的程式當成死碼；`DEBUG_CODE (...)`／`DEBUG_CODE_BEGIN ()…END ()` 在模組定義 `MDEPKG_NDEBUG` 或 `PcdDebugPropertyMask` 沒有 `0x04`（DEBUG_CODE_ENABLED）時不收。判斷得出來的分支只收會編譯的那邊，其他條件編譯兩邊都收；被剪分支裡落單的括號會補回去，避免檔案失去平衡。巨集展開出來的呼叫看不到。
 - INF `[Sources]` 的 `| MSFT`／`| GCC` 依平台 toolchain 只收會編譯的那份（`RELEASE_CLANGPDB` 屬 GCC；可在 platform.json 設 `toolchainFamily` 覆寫）。
 - 組合語言（`.nasm`／`.asm`／`.S`）只收匯出的標籤（`global ASM_PFX(...)`、`PROC`）和裡面的 `call`／`jmp`，當成函式節點。
 - C++：`Class::Method` 保留類別名稱（`extern "C" {`、`namespace`、`class` 內的定義都會掃到）；`obj->Method()` 和類別方法內的非限定呼叫只在該類別的繼承鏈上找，不會連到無關類別或同名自由函式。
 - Protocol 實作表依 `.Member = Fn` 的名稱對應；照順序寫的初始化列表只有欄位數完全相符才用。巢狀成員 `X->A.B` 依完整路徑解析。綁定到 Protocol 的呼叫只找 install 該 GUID 的模組；萬用 stub、掛勾、只填少數成員的物件不當成實作；私有結構借用 Protocol 的成員型別、或整個嵌了一份 Protocol 時，只有該結構的物件真的交出去（install／PPI 描述符／回傳／`*Out = &Dev->PciIo`）才當成實作；呼叫端自己連結的實作優先。
 - 成員呼叫 `X->Member(...)` 找不到綁定的 Protocol 時，才用「哪裡把函式指派給 `.Member`」來猜；`X` 的宣告型別看得出來時，只接受同型別的指派（避免 Allocate、Free 這類同名成員亂連），否則記成 `member_type_mismatch`。
-- `gST->ConOut／ConIn／StdErr` 和 `gST->Console*Handle` 上的介面只連 console splitter 的實作；`mDevs[常數].Ptr->X ()` 只連寫進那個索引的物件。
+- `gST->ConOut／ConIn／StdErr` 和 `gST->Console*Handle` 上的介面只連 console splitter 的實作（猜測沒猜到時直接用 splitter 自己的那個成員）；`mDevs[常數].Ptr->X ()` 只連寫進那個索引的物件。
 - PEI／SEC 與 DXE／SMM／BDS 之間不互連成員實作；註冊宿主要從模組進入點、函式庫建構子或 protocol／表格等來源出發，沿已編譯程式碼提到的名稱可達，否則它的註冊（連結時會被丟掉）移除；藏在「沒人 install 的 protocol」判斷式裡的註冊，都會移除；從未被設定的檔案層級指標（`STATIC`，或只有這個檔案用到的）不產生呼叫；跨行的 `#if … \` 條件會接起來求值，只在條件下定義的衍生巨集會依它的條件判斷。
 - `STATIC` 函式只連同一個 .c 的呼叫者；呼叫名稱是參數或區域變數（函式指標）時不連同名函式。
 - 資料表（有初始值的全域陣列／結構）會連 `uses_table`（哪些函式用到它）和 `table_fn`（表裡列了哪些函式）。
 - INF `[Sources]` 在 INF 旁邊找不到時，會依 PACKAGES_PATH 每個根目錄找同一個相對路徑；還是找不到會列在 warnings。
 - 預編譯的 `.lib`（INF 只有 `[Binaries] LIB|...`，或 `STATIC_LIBRARY_FILES` 裡沒有模組產出的 `.lib`）沒有原始碼，不在索引裡；`index` 的 warnings 會列出有哪些。
 - 不在索引範圍：DSC／FDF 本身（PCD 值只取自各模組的 AutoGen.h，`_PCD_VALUE_*` 也收在 `defines` 表）、ACPI、VFR／HFR、UNI、只有二進位的模組、函式型巨集展開出來的呼叫，以及執行時才決定的索引、handle 和欄位值。`calls` 邊代表程式碼裡的呼叫，不代表執行時一定會跑到。
+- 映像內容報告：判斷的是「這段程式在這個平台會不會執行」，不是「檔案實體在不在 ROM 裡」。FD 範圍外的 FV（`fvsOutside`）不會被派發，裡面的模組不列入索引，記在 `image.outside_skipped`，warnings 另列名單。模組的 GUID 在映像裡找不到（建置時改過 GUID）時，用檔名對回映像裡的檔案，前提是那個檔案沒有被其他模組的 GUID 認走（`image.guid_mismatch_name_matched`）。
+- `#define A_c B` 這種把函式改名的巨集：節點用實際編譯出來的名稱 B，原本寫的名稱存在 `writtenAs`；只有在目前條件下唯一成立的那個定義才算。
+- 函式庫有多個實作（例如 SMM 版與 DXE 版）時，目前依 DSC 解出來的那一份連結，還沒有依宿主模組型別分別選。
+- 開檔按鈕：「以 Code 開啟」用環境變數 `CODE_FLOW_EDITOR` 指定的編輯器，沒有就找 PATH 裡的 `code`（VS Code），以 `-g 檔案:行號` 開啟；都沒有時會提示。只能開建置集內、repo 底下的檔案。
 - 同名函式候選超過 `max_edges_per_name`（預設 5）時不連線，記到「無法解析」。
 - 每次 index 會寫一個新的 `flow-<時間>.db`，再把 `current.txt` 指過去，不會覆蓋正在被讀的檔案，所以重建時不用關掉網頁或 OpenCode。舊的資料庫沒人用時會在下次 index 刪掉；還被開著的會先留著。網頁和 MCP 每次查詢才開資料庫，查完就關。`index --finish` 只在最後一步（寫 `current.txt`）失敗、留下 `flow.db.tmp` 時才需要。
 - 資料庫超過 `max_db_mb`（預設 2048 MB）時停止並回報是哪個階段。兩個上限在 `%LOCALAPPDATA%\DevToolbox\code-flow\platforms\<名稱>\platform.json` 的 `limits`。

@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.4.6] - 2026-12-02
+
+大份 log 整份都能比對、log 播放器自動模式與開檔按鈕、給 agent 的 log 摘要，並依第 11 輪實機驗證修正連線。
+
+### Added
+- `analyze_log`（MCP）／`analyze-log`（CLI）：給 log 檔路徑，讀完整份後只回傳摘要：最後一行有對到的函式與當時的模組／階段、ASSERT、疑似錯誤的行、最後載入的模組、結尾幾十行各自對到的函式；`around` 可看指定行前後。約一百萬行、50 MB 的 log 約 25 秒，回傳約 26 KB。
+- Log 面板「▶ 自動」：一行行自己往下跑（0.3／1／2.5 秒一行），遇到 ASSERT 停下，空白鍵切換。
+- 函式細節面板「以 Code 開啟」（跳到該行）與「在檔案總管顯示」。編輯器用環境變數 `CODE_FLOW_EDITOR`，沒有就找 PATH 裡的 `code`；只開建置集內、repo 底下的檔案。
+- 計數器 `image.guid_mismatch_name_matched`、`image.outside_skipped`、`members.builder_assigned`、`members.private_lib_instance_dropped`、`members.console_splitter_direct`、`functions.macro_renamed`、`calls.const_guard_pruned`、`scan.debug_code_dropped`。
+
+### Changed
+- 網頁 log 不再只比對前 30 萬行：分段送出整份比對，上限改為 256 MB。
+- 載入 log 後焦點停在最後一個 ASSERT，沒有就停在最後一行有對到的地方（原本停在開頭）。
+- 映像內容報告的 `fvsOutside`（FD 範圍外的 FV）維持不算進映像：裡面的模組不會派發，不列入索引，warnings 另列名單（F8）。
+
+### Fixed
+- 建置時改寫了 FILE_GUID 的模組，不再被映像過濾誤刪：GUID 對不到時用檔名對回映像裡的檔案（該檔案沒被其他模組的 GUID 認走時）（#78）。
+- 成員呼叫的接收者是參數時，看呼叫端傳進來的是什麼；是由某個建構函式填好的物件時（`Build…(&Obj)` 裡 `Obj->Op = Fn`），連到那個建構函式指派的函式（F2b）。別的函式庫私有、沒有交出去的 shim 不再當成這個呼叫的實作（F2a）。
+- `#define A_c B` 把函式改名時，節點用實際編譯出來的名稱 B（原名存在 `writtenAs`），只在目前條件下唯一成立的定義才算，不把其他架構的死定義當成函式（#79）。
+- GUID 欄位守衛只看呼叫所在那一層 `if` 的條件，`else if` 不再被前面分支的條件放寬（F4，#75 殘留）。
+- 函式最外層 `if (IsX ()) return …;`，IsX() 只回傳一個建置時就固定的 PCD 且算出來為真時，後面的程式當成死碼（呼叫、表格使用、debug 字串都不收）（F5）。
+- `DEBUG_CODE`／`DEBUG_CODE_BEGIN…END` 在模組定義 `MDEPKG_NDEBUG` 或 `PcdDebugPropertyMask` 沒有 0x04（DEBUG_CODE_ENABLED）時不收。0x0f 含 0x04，所以這種設定下照樣收（0x20 是 ASSERT 後 deadloop，與 DEBUG_CODE 無關）。
+- 接收者確定是 console（`gST->Con*`、或經 `Console*Handle` 開到的全域指標）但猜測沒猜到 splitter 時，直接用 splitter 自己的那個成員，不再變成零邊加 `member_call`（#65）。
+
 ## [0.4.5] - 2026-12-02
 
 依第 10 輪實機驗證修正連線正確率，並修好大份 log 卡住。

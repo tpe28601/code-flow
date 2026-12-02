@@ -27,7 +27,7 @@ PHASE_HINT = (("DXE IPL Entry", "DXE"), ("Loading driver", "DXE"), ("Loading PEI
               ("BdsEntry", "BDS"))
 MIN_LITERAL = 6          # literal characters a pattern needs before it may claim a line
 MAX_CANDIDATES = 5
-MAX_LINES = 300000
+MAX_LINES = 300000     # per request: the page and analyze_log send a long log in pieces
 MAX_MATCH_CHARS = 1000   # a line longer than this (a hex dump) is matched on its start only
 MEMO_SIZE = 50000
 
@@ -204,7 +204,7 @@ def map_lines(matcher, lines, first=1, state=None):
     seen = set(state.get("seen") or ())
     memo = {}
     for number, raw in enumerate(lines, first):
-        if number > MAX_LINES:
+        if number - first >= MAX_LINES:
             break
         text = raw.rstrip("\r\n")
         if not text.strip():

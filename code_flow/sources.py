@@ -236,14 +236,15 @@ GUID_TEXT = re.compile(r"^[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$"
 
 
 def parse_image_report(path):
-    """-> {"fvs": [(fv, parent)], "files": [(fv, GUID, name)] in image order, "outside": set(GUID)} or None."""
+    """-> {"fvs": [(fv, parent)], "files": [(fv, GUID, name)] in image order,
+    "outside": {GUID: (fv, name)} for the FVs listed outside the FD regions (`fvsOutside`)} or None."""
     try:
         data = json.loads(read_text(Path(path)).lstrip("﻿"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("fds"), list):
         return None
-    fvs, files, outside = [], [], set()
+    fvs, files, outside = [], [], {}
     for fd in data["fds"]:
         if not isinstance(fd, dict):
             continue
@@ -261,10 +262,11 @@ def parse_image_report(path):
                     if inside:
                         files.append((name, guid.upper(), str(f.get("name") or "")))
                     else:
-                        outside.add(guid.upper())
+                        outside.setdefault(guid.upper(), (name, str(f.get("name") or "")))
     if not files:
         return None
-    return {"fvs": fvs, "files": files, "outside": outside - {g for _, g, _ in files}}
+    inside = {g for _, g, _ in files}
+    return {"fvs": fvs, "files": files, "outside": {g: v for g, v in outside.items() if g not in inside}}
 
 
 def find_image_report(build_dir, limit_mb=32):

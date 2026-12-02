@@ -415,6 +415,116 @@ class Flow:
         return {"file": file, "start": start, "end": min(end, len(lines)),
                 "lines": [f"{n:>5}  {lines[n - 1]}" for n in range(start, min(end, len(lines)) + 1)]}
 
+    PROBLEM = re.compile(r"ASSERT|!!!!|Exception|CpuDeadLoop|\bERROR\b|\b(?:fail(?:ed|ure)?|FAIL(?:ED)?)\b|"
+                         r"\b(?:Not Found|Unsupported|Device Error|Time ?out|Out of Resources|Access Denied|Aborted|"
+                         r"Security Violation|Invalid Parameter|Load Error)\b|\bhang", re.I)
+
+    def analyze_log(self, path=None, text=None, tail=40, around=None, window=20, problems=60):
+        """A whole DEBUG log in one call, summarised for an agent: where it stopped (the last line, the
+        module loaded last, the last line that maps to code), every ASSERT, the lines that look like
+        errors with the function that printed them, the modules loaded last, and the tail (or the lines
+        around one line number) with their functions. Any size: read and mapped in pieces."""
+        from code_flow import logmap
+        if path:
+            source = Path(path).expanduser()
+            if not source.is_file():
+                raise ToolError("NOT_FOUND", f"找不到 log 檔：{path}")
+            if source.stat().st_size > 512 * 1024 * 1024:
+                raise ToolError("INVALID_ARGUMENTS", "log 超過 512 MB。")
+            text = source.read_bytes().decode("utf-8", "replace")
+        if not isinstance(text, str) or not text.strip():
+            raise ToolError("INVALID_ARGUMENTS", "需要 log 檔路徑或內容。")
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        matcher = logmap.matcher_for(self.conn, self.db_file)
+        total, counts, state = len(lines), {}, None
+        mapped = {}                    # line number -> item, only for the lines this summary shows
+        asserts, found, loads, last = [], [], [], None
+        tail = max(1, min(int(tail or 40), 400))
+        window = max(1, min(int(window or 20), 200))
+        wanted = set(range(max(1, total - tail + 1), total + 1))
+        if around:
+            wanted |= set(range(max(1, int(around) - window), min(total, int(around) + window) + 1))
+        for start in range(0, total, 50000):
+            out, state = logmap.map_lines(matcher, lines[start:start + 50000], start + 1, state)
+            for item in out:
+                counts[item["kind"]] = counts.get(item["kind"], 0) + 1
+                last = item
+                if item["kind"] == "load":
+                    loads.append(item)
+                    del loads[:-20]
+                elif item["kind"] == "assert":
+                    asserts.append(item)
+                    del asserts[:-50]
+                if item["n"] in wanted:
+                    mapped[item["n"]] = item
+            for k, raw in enumerate(lines[start:start + 50000], start + 1):
+                if self.PROBLEM.search(raw[:1000]):
+                    found.append(k)
+                    del found[:-problems]
+        # Error-looking lines outside the tail: map each on its own (without the running module, which
+        # only breaks ties, so a few may stay "not sure").
+        extra = {}
+        for n in found:
+            if n not in mapped:
+                hit = logmap.map_lines(matcher, [lines[n - 1]], n)[0]
+                if hit:
+                    extra[n] = hit[0]
+        briefs = {}
+
+        def brief(nid):
+            if nid not in briefs:
+                row = self.conn.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone()
+                briefs[nid] = self.brief(row) if row else {"id": nid}
+            return briefs[nid]
+
+        def show(n, item=None):
+            item = item or mapped.get(n) or extra.get(n)
+            out = {"n": n, "text": lines[n - 1].rstrip("\r")[:400]}
+            if item:
+                node = brief(item["id"])
+                out["function" if item["kind"] != "load" else "loads"] = node.get("name")
+                at = node.get("at")
+                if item.get("line") and at:
+                    at = at.rsplit(":", 1)[0] + f":{item['line']}"
+                if at:
+                    out["at"] = at
+                if item.get("module") and item["kind"] != "load":
+                    out["module"] = self.module_name(item["module"])
+                if item.get("sure") is False:
+                    out["sure"] = False
+                    out["others"] = len(item.get("candidates") or ()) + (item.get("more") or 0)
+            return out
+
+        result = {"total": total, "matched": sum(counts.values()), "counts": counts,
+                  "stopped": {"lastLine": show(total) if total else None,
+                              "lastMapped": show(last["n"], last) if last else None,
+                              "lastLoaded": show(loads[-1]["n"], loads[-1]) if loads else None,
+                              "phase": (state or {}).get("phase", "")},
+                  "asserts": [dict(show(a["n"], a), expr=a.get("expr", "")) for a in asserts],
+                  "problems": [show(n) for n in found],
+                  "recentLoads": [show(a["n"], a) for a in loads[-10:]],
+                  "tail": [show(n) for n in range(max(1, total - tail + 1), total + 1)]}
+        if around:
+            lo, hi = max(1, int(around) - window), min(total, int(around) + window)
+            result["around"] = [show(n) for n in range(lo, hi + 1)]
+        return result
+
+    def source_path(self, ref=None, file=None, line=None):
+        """-> (absolute path, line) of a node's (or a build-set file's) source, only inside the repo."""
+        if ref:
+            row = self.lookup(ref)
+            file, line = row["file"], line or row["line_start"]
+        if not file:
+            raise ToolError("INVALID_ARGUMENTS", "需要節點或檔案。")
+        if not self.conn.execute("SELECT 1 FROM nodes WHERE file=? LIMIT 1", (file,)).fetchone():
+            raise ToolError("NOT_IN_BUILD_SET", "只能開建置集內的檔案。")
+        path = (self.repo / file).resolve()
+        if self.repo.resolve() not in path.parents or not path.is_file():
+            raise ToolError("NOT_IN_BUILD_SET", "只能開 repo 內存在的檔案。")
+        return path, max(1, int(line or 1))
+
     # ---------- web-facing ----------
     def dispatch_span(self, phase):
         span = self.conn.execute("SELECT COUNT(*) c, MIN(seq) lo, MAX(seq) hi FROM dispatch WHERE phase=?",
@@ -526,9 +636,8 @@ class Flow:
         counts = {}
         for item in mapped:
             counts[item["kind"]] = counts.get(item["kind"], 0) + 1
-        last = first + len(lines) - 1
         result = {"total": len(lines), "matched": len(mapped), "counts": counts,
-                  "truncated": last > logmap.MAX_LINES, "state": state}
+                  "truncated": len(lines) > logmap.MAX_LINES, "state": state}
 
         def site(nid, line):
             at = nodes.get(nid, {}).get("at")

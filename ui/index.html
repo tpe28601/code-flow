@@ -165,6 +165,10 @@
           <label class="cf-inline tb-small" title="取消時，畫布只留目前這一行的路徑"><input type="checkbox" id="log-keep" checked>保留走過的路徑</label>
           <button id="log-prev" class="tb-btn tb-btn--sm" type="button" title="上一行（↑）" disabled>▲</button>
           <button id="log-next" class="tb-btn tb-btn--sm" type="button" title="下一行（↓）" disabled>▼</button>
+          <button id="log-play" class="tb-btn tb-btn--sm" type="button" title="自動一行一行往下（空白鍵）" aria-pressed="false" disabled>▶ 自動</button>
+          <select id="log-speed" class="tb-select tb-select--sm cf-log-speed" title="自動播放的速度" aria-label="自動播放的速度">
+            <option value="300">快（0.3 秒）</option><option value="1000" selected>每秒一行</option><option value="2500">慢（2.5 秒）</option>
+          </select>
           <button id="log-load" class="tb-btn tb-btn--sm" type="button">開啟檔案…</button>
           <button id="log-paste" class="tb-btn tb-btn--sm" type="button">貼上</button>
           <input id="log-file" type="file" accept=".log,.txt,text/plain" hidden>

@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -155,9 +157,38 @@ class Api:
                 raise HttpError(400, "INVALID_ARGUMENTS", "first 必須是正整數。")
             return 200, {"ok": True, **flow.map_log(body.get("text"), compact=bool(body.get("compact", True)),
                                                     first=first, state=body.get("state"))}
+        if method == "POST" and path == "/api/open":
+            line = body.get("line")
+            if line is not None and (not isinstance(line, int) or isinstance(line, bool)):
+                raise HttpError(400, "INVALID_ARGUMENTS", "line 必須是整數。")
+            target, line = flow.source_path(body.get("node") or None, body.get("file") or None, line)
+            return 200, {"ok": True, **open_local(target, line, body.get("with"))}
         if method == "GET" and path == "/api/stats":
             return 200, {"ok": True, "stats": flow.stats()}
         raise HttpError(404, "NOT_FOUND", "沒有這個 API。")
+
+
+def open_local(path, line, how):
+    """Open a source file on this computer: in VS Code at the line (`code -g`), or selected in the file
+    manager. The editor command can be changed with the CODE_FLOW_EDITOR environment variable."""
+    text = str(path)
+    if re.search(r'["%&|^<>]', text):
+        raise ToolError("INVALID_ARGUMENTS", "路徑含有無法安全傳給外部程式的字元。")
+    if how == "explorer":
+        if os.name == "nt":
+            subprocess.Popen(f'explorer /select,"{text}"')
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", text])
+        else:
+            subprocess.Popen(["xdg-open", str(Path(text).parent)])
+        return {"opened": text, "with": "explorer"}
+    if how not in (None, "", "code"):
+        raise ToolError("INVALID_ARGUMENTS", "with 只能是 code 或 explorer。")
+    editor = os.environ.get("CODE_FLOW_EDITOR") or shutil.which("code")
+    if not editor:
+        raise ToolError("EDITOR_NOT_FOUND", "找不到 VS Code 的 code 指令（安裝時勾選加入 PATH，或設定 CODE_FLOW_EDITOR）。")
+    subprocess.Popen([editor, "-g", f"{text}:{line}"])
+    return {"opened": text, "line": line, "with": "code"}
 
 
 class LocalServer(ThreadingHTTPServer):

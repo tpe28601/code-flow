@@ -10,6 +10,7 @@ argument text, and member assignments (`X->Y = Func;`).
 """
 
 from bisect import bisect_right
+from collections import defaultdict
 import re
 import sys
 import warnings
@@ -441,6 +442,64 @@ def restore_orphans(pruned, plain):
     return "".join(out)
 
 
+RENAME = re.compile(rf"^[ \t]*#[ \t]*define[ \t]+({IDENT})[ \t]+({IDENT})[ \t]*(?://.*|/\*.*)?$", re.M)
+
+
+def live_renames(text, base, known):
+    """`#define proc_c proc` in a branch that is compiled: a function written as `proc_c` is linked as
+    `proc` (#79). Each define is tested by putting a marker on its (blanked) line and pruning the file."""
+    found = [(m.start(), m[1], m[2]) for m in RENAME.finditer(text) if m[2] not in KEYWORDS and not m[1].isupper()
+             and re.search(rf"^{re.escape(m[1])}\s*\(|[\w*]\s+{re.escape(m[1])}\s*\([^;]*$", text, re.M)]
+    if not any(name != value for _, name, value in found):
+        return {}
+    marked = list(base)
+    for k, (offset, _, _) in enumerate(found):
+        tag = f"_cfdef{k}_"
+        if base[offset:offset + len(tag)].strip():
+            continue
+        marked[offset:offset + len(tag)] = tag
+    live = drop_if0(text, "".join(marked), known)
+    targets = defaultdict(set)
+    for k, (_, name, value) in enumerate(found):
+        if f"_cfdef{k}_" in live:
+            targets[name].add(value)
+    return {name: next(iter(v)) for name, v in targets.items() if len(v) == 1 and name not in v}
+
+
+DEBUG_CODE_BLOCK = re.compile(r"\bDEBUG_CODE_BEGIN\s*\(\s*\)\s*;?(.*?)\bDEBUG_CODE_END\s*\(\s*\)", re.S)
+DEBUG_CODE_CALL = re.compile(r"\bDEBUG_CODE\s*\(")
+
+
+def debug_code_off(known):
+    """True when `DEBUG_CODE (...)` / `DEBUG_CODE_BEGIN ()` blocks are not built in: MDEPKG_NDEBUG is set, or
+    the module's PcdDebugPropertyMask lacks DEBUG_PROPERTY_DEBUG_CODE_ENABLED (0x04). Unknown -> False."""
+    if not known:
+        return False
+    if "MDEPKG_NDEBUG" in known.get("defined", ()) or (
+            "MDEPKG_NDEBUG" in known and "MDEPKG_NDEBUG" not in known.get("undefined", ())):
+        return True
+    mask = (known.get("pcd") or {}).get("PcdDebugPropertyMask")
+    try:
+        return mask is not None and not int(str(mask).rstrip("uUlL"), 0) & 0x04
+    except ValueError:
+        return False
+
+
+def blank(text, start, end):
+    return text[:start] + "".join("\n" if ch == "\n" else " " for ch in text[start:end]) + text[end:]
+
+
+def drop_debug_code(cleaned):
+    """Blank DEBUG_CODE blocks (keeping line numbers): with debug code off they are not compiled."""
+    for m in reversed(list(DEBUG_CODE_BLOCK.finditer(cleaned))):
+        cleaned = blank(cleaned, m.start(), m.end())
+    for m in reversed(list(DEBUG_CODE_CALL.finditer(cleaned))):
+        close = match_brace(cleaned, m.end() - 1, "(", ")")
+        if close > m.end():
+            cleaned = blank(cleaned, m.start(), close + 1)
+    return cleaned
+
+
 def scan(text, known=None):
     literals = []
     base = clean(text, literals)
@@ -455,18 +514,24 @@ def scan(text, known=None):
             cleaned, restored = restore_orphans(cleaned, plain), True
             if balance(cleaned) > balance(plain):
                 cleaned, fallback, restored = plain, True, False
+    debug_off = debug_code_off(known) and ("DEBUG_CODE" in cleaned)
+    if debug_off:
+        cleaned = drop_debug_code(cleaned)
     lines = Lines(cleaned)
     raw_lines = text.splitlines()
     result = {"functions": [], "globals": [], "structs": {}, "aliases": {}, "memberTypes": {},
               "defines": numeric_defines(raw_lines)}
     result["_literals"] = [(o, s) for o, s in literals if not cleaned[o].isspace()]
     result["_known"] = known
+    if debug_off:
+        result["debugCodeDropped"] = True
     if undecided:
         result["undecided"] = sorted(undecided)
     if fallback:
         result["pruneFallback"] = True
     if restored:
         result["pruneRestored"] = True
+    result["renames"] = live_renames(text, base, known)
     result["fileVars"] = {}
     result["externs"] = []   # `extern TYPE mX;`: a declaration of someone else's variable, not a definition
     result["classes"] = {}
@@ -691,10 +756,12 @@ def _function(result, name, cleaned, head_start, body_start, body_end, lines, ra
     body = cleaned[body_start:body_end + 1]
     calls, members, assigns = [], [], []
     dead = dead_after_guard(body, body_start, result.get("_known"))
+    dead_line = None
     if dead is not None:
         # Everything after an always-taken early return is not compiled into a live path.
         body = body[:dead - body_start] + "".join("\n" if ch == "\n" else " " for ch in body[dead - body_start:])
         result["deadGuards"] = result.get("deadGuards", 0) + 1
+        dead_line = lines.at(len(cleaned[:dead].rstrip()) - 1)   # the guard's last line: the last one that runs
     for m in CALL.finditer(body):
         callee = m[1]
         if callee in KEYWORDS:
@@ -738,7 +805,7 @@ def _function(result, name, cleaned, head_start, body_start, body_end, lines, ra
                         "line": lines.at(body_start + m.start())})
     start_line = lines.at(head_start)
     strings = [(lines.at(o), " ".join(s.split())) for o, s in result.get("_literals", ())
-               if body_start <= o <= body_end]
+               if body_start <= o <= body_end and (dead is None or o < dead)]
     result["functions"].append({
         "name": name, "line": start_line, "end": lines.at(body_end),
         "calls": calls, "memberCalls": members, "assigns": assigns, "strings": strings,
@@ -749,6 +816,8 @@ def _function(result, name, cleaned, head_start, body_start, body_end, lines, ra
         # keeps another function linked in (#72).
         "idents": sorted(sys.intern(n) for n in set(re.findall(IDENT, body)) - KEYWORDS if not n.isupper()),
     })
+    if dead_line:
+        result["functions"][-1]["liveTo"] = dead_line
 
 
 def snippet(raw_lines, line):
