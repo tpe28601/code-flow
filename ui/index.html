@@ -73,13 +73,13 @@
             <button class="tb-seg__btn" type="button" data-phase="DXE" aria-pressed="false">DXE</button>
             <button class="tb-seg__btn" type="button" data-phase="BDS" aria-pressed="false">BDS</button>
           </div>
-          <button id="btn-log" class="tb-btn tb-btn--sm" type="button" aria-pressed="false" aria-controls="log-panel"
-            title="貼上開機 log，逐行看每一行是哪裡印的">Log</button>
           <button class="tb-btn tb-btn--sm" type="button" data-phase="SMM" aria-pressed="false"
             aria-label="SMM（系統管理模式）" title="跳到系統管理模式的模組清單">SMM 模式</button>
           <button id="btn-only-phase" class="tb-btn tb-btn--sm" type="button" hidden
             title="清掉其他階段，只留這個階段重新展開（可復原；熟手也可 Shift＋點階段）">只看</button>
         </div>
+        <button id="btn-log" class="tb-btn tb-btn--sm" type="button" aria-pressed="false" aria-controls="log-panel"
+          title="貼上開機 log，逐行看每一行是哪裡印的">開機 log</button>
         </div>
         <div class="cf-tool-group" role="group" aria-label="編輯">
         <button id="btn-back" class="tb-btn tb-btn--sm" type="button" title="復原（Ctrl+Z）" disabled><i data-tb-icon="history"></i>復原</button>
@@ -120,7 +120,7 @@
         </div>
       </div>
       <div class="cf-workspace">
-        <div id="graph" class="cf-graph" aria-label="流程圖"></div>
+        <div id="graph" class="cf-graph" tabindex="0" role="application" aria-label="流程圖" aria-describedby="graph-keys"></div>
         <div id="empty" class="cf-empty tb-hidden"></div>
         <div id="clear-hint" class="cf-empty" hidden>搜尋節點加入畫布，或選擇上方的開機階段。</div>
         <div id="selection-bar" class="cf-selection-bar" role="group" aria-label="批次節點操作" hidden>
@@ -139,11 +139,11 @@
         <details class="cf-legend-pop" id="legend-pop">
           <summary class="tb-btn tb-btn--sm" title="節點顏色與連線樣式">? 圖例</summary>
           <div class="cf-legend-box"><div class="cf-legend" id="legend"></div>
-            <p class="cf-keys tb-small tb-muted">鍵盤：方向鍵移動選取、Enter 展開、Backspace 收合、空白鍵細節、/ 搜尋、F 縮放至全圖、Ctrl+Z 復原</p></div>
+            <p id="graph-keys" class="cf-keys tb-small tb-muted">方向鍵選取節點，Enter 展開，Backspace 收合，空白鍵開關細節，/ 搜尋，F 縮放至全圖，Ctrl+Z 復原，Ctrl+Shift+Z 或 Ctrl+Y 重做。</p></div>
         </details>
         <aside class="cf-detail" id="detail" aria-label="節點或連線細節" hidden>
           <div class="cf-detail-header">
-            <div id="detail-heading"></div>
+            <div><span id="detail-kind"></span><h2 id="detail-heading" tabindex="-1"></h2></div>
             <button id="detail-close" class="tb-btn tb-btn--sm" type="button" aria-label="關閉細節">×</button>
           </div>
           <div class="cf-actions" id="detail-actions"></div>
@@ -189,15 +189,19 @@
           <button id="log-assert-prev" class="tb-btn tb-btn--sm" type="button" disabled>上一個 ASSERT</button>
           <button id="log-assert-next" class="tb-btn tb-btn--sm" type="button" disabled>下一個 ASSERT</button>
           <span id="log-q-count" class="tb-muted"></span>
+          <span id="log-route" class="cf-log-route tb-small tb-muted" aria-live="polite"></span>
         </div>
         <div id="log-boot-empty" class="cf-log-empty" hidden><span id="log-boot-msg"></span>
           <button id="log-boot-all" class="tb-btn tb-btn--sm" type="button">查看本段原始 log</button></div>
-        <div id="log-route" class="tb-small tb-muted" aria-live="polite"></div>
         <div id="log-alt" class="cf-log-alt tb-small" hidden></div>
         <div id="log-empty" class="cf-log-empty tb-muted">開啟或貼上一份 DEBUG 開機 log。之後用 ↑ ↓ 一行一行看，畫布會標出那一行是哪個函式印的，以及從開機階段走到那裡的路徑。</div>
         <div id="log-nomatch" class="cf-log-empty cf-log-nomatch" hidden>這份 log 沒有對到目前平台的程式碼。
           <button id="log-show-all" class="tb-btn tb-btn--sm" type="button">顯示全部</button></div>
         <div id="log-view" class="cf-log-view" tabindex="0" role="listbox" aria-label="log 內容" hidden><div id="log-rows"></div></div>
+        <details id="log-detail" class="cf-log-detail" hidden>
+          <summary><strong id="log-detail-title"></strong> <span id="log-source" class="tb-small tb-muted"></span></summary>
+          <pre id="log-full" class="tb-log" tabindex="0"></pre>
+        </details>
       </section>
       <nav id="crumbs" class="cf-crumbs" aria-label="目前路徑"></nav>
     </main>

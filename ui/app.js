@@ -92,7 +92,7 @@
         'padding': 8, 'background-color': surface, 'border-width': 2, 'border-color': muted,
         'font-family': cssVar('--tb-font') || 'sans-serif' } },
       { selector: 'node[?expanded]', style: { 'border-width': 3, 'background-color': cssVar('--tb-surface-2') } },
-      { selector: 'node:selected', style: { 'overlay-color': cssVar('--tb-accent'), 'overlay-opacity': 0.18, 'overlay-padding': 6 } },
+      { selector: 'node:selected', style: { 'outline-color': text, 'outline-width': 2, 'outline-offset': 3 } },
       { selector: 'node[?pinned]', style: { 'border-style': 'double', 'border-width': 5 } },
       { selector: 'edge', style: {
         'width': 1.6, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle', 'arrow-scale': 0.9,
@@ -122,9 +122,9 @@
     style.push({ selector: 'edge[kind = "next"]', style: { 'width': 2.2 } });
     style.push({ selector: 'node#phase\\:SMM', style: { 'border-style': 'dashed', 'border-width': 3, 'border-color': mark } });
     var accent = cssVar('--tb-accent');
-    style.push({ selector: 'node.cf-log-seen', style: { 'background-color': cssVar('--tb-surface-2'), 'border-style': 'solid' } });
+    style.push({ selector: 'node.cf-log-seen', style: { 'border-color': mark, 'border-width': 4, 'border-style': 'dashed' } });
     style.push({ selector: 'node.cf-log-trail', style: { 'border-color': accent, 'border-width': 3 } });
-    style.push({ selector: 'node.cf-log-current', style: { 'border-color': accent, 'border-width': 6,
+    style.push({ selector: 'node.cf-log-current', style: { 'border-color': accent, 'border-width': 6, 'border-style': 'solid',
       'underlay-color': accent, 'underlay-opacity': 0.22, 'underlay-padding': 9 } });
     style.push({ selector: 'edge.cf-log-trail', style: { 'line-color': accent, 'target-arrow-color': accent, 'width': 3.2,
       'opacity': 1 } });
@@ -461,6 +461,7 @@
   }
 
   function updateButtons() {
+    updateGraphLabel();
     writeHash();
     $('btn-back').disabled = !history.length;
     $('btn-forward').disabled = !redoHistory.length;
@@ -694,6 +695,7 @@
         }
         state.expanded[id] = true;
         relabel(anchor.data('expanded', true));
+        updateGraphLabel();
         if (anchor.data('kind') === 'phase') { state.span[id] = { total: r.total, first: r.first, last: r.last }; }
         if (state.phase) { markPhase(); }
       });
@@ -820,6 +822,16 @@
     $('btn-right').setAttribute('aria-expanded', String(!$('detail').hidden));
   }
 
+  function updateGraphLabel() {
+    var node = state.selected && cy.getElementById(state.selected);
+    var label = '流程圖';
+    if (node && node.nonempty()) {
+      var d = node.data();
+      label += '，' + d.name + '，' + (KIND_LABEL[d.kind] || d.kind) + '，' + (state.expanded[d.id] ? '已展開' : '未展開');
+    }
+    $('graph').setAttribute('aria-label', label);
+  }
+
   function clearInspector(preserveSelection) {
     detailRevision++;
     detailNode = null;
@@ -828,6 +840,7 @@
     pathPanel = null;
     activeBulk = null;
     state.selected = '';
+    updateGraphLabel();
     state.preview = null;
     state.keepPath = false;
     if (cy && !preserveSelection) { cy.elements().unselect(); }
@@ -1011,9 +1024,9 @@
     if (!n) { return; }
     var element = cy.getElementById(n.id);
     var type = n.id === 'phase:SMM' ? '管理模式' : (KIND_LABEL[n.kind] || n.kind);
-    $('detail-heading').innerHTML = '<span class="cf-kind cf-k-' + esc(n.kind) + '">' +
-      esc(type) + '</span>' + (element.hasClass('cf-hidden-node') ? ' <span class="tb-muted tb-small">已隱藏</span>' : '') +
-      '<h2>' + esc(n.name) + '</h2>';
+    $('detail-kind').innerHTML = '<span class="cf-kind cf-k-' + esc(n.kind) + '">' +
+      esc(type) + '</span>' + (element.hasClass('cf-hidden-node') ? ' <span class="tb-muted tb-small">已隱藏</span>' : '');
+    $('detail-heading').textContent = n.name;
     $('detail-tabs').hidden = false;
     $('detail-tabs').querySelector('[data-tab="relations"]').disabled = n.kind === 'fv';
     $('detail-tabs').querySelector('[data-tab="code"]').disabled = !n.at;
@@ -1436,7 +1449,8 @@
     detailEdge = edge.data();
     refreshPath();
     var path = edge.source().data('name') + ' → ' + edge.target().data('name');
-    $('detail-heading').innerHTML = '<span class="cf-kind">連線</span><h2>' + esc(EDGE_LABEL[detailEdge.kind] || detailEdge.kind) + '</h2>';
+    $('detail-kind').innerHTML = '<span class="cf-kind">連線</span>';
+    $('detail-heading').textContent = EDGE_LABEL[detailEdge.kind] || detailEdge.kind;
     $('detail-actions').innerHTML = '';
     $('detail-tabs').hidden = true;
     var sites = relationSites(detailEdge), evidence = sitesMarkup(sites);
@@ -1615,8 +1629,14 @@
         $('results').innerHTML = html || '<li class="tb-muted">找不到</li>';
         $('results').onclick = function (ev) {
           var peek = ev.target.closest('button[data-peek]'), button = ev.target.closest('button[data-i]');
-          if (peek) { var seenHit = r.results[+peek.dataset.peek]; select(seenHit.id, seenHit, { open: true }); return; }
-          if (button) { addFromSearch(r.results[+button.dataset.i]); }
+          if (peek) {
+            var seenHit = r.results[+peek.dataset.peek];
+            select(seenHit.id, seenHit, { open: true });
+            $('detail-heading').focus();
+          } else if (button) {
+            addFromSearch(r.results[+button.dataset.i]);
+            $('graph').focus();
+          }
         };
       }).catch(function (err) {
         if (revision === searchRevision && platform === state.platform) {
@@ -1964,6 +1984,7 @@
     $('log-view').hidden = !logState.lines.length;
     var only = $('log-only').checked;
     logState.visible = only ? logState.order.slice() : logState.lines.map(function (_, i) { return i + 1; });
+    $('log-detail').hidden = visibleIndex(logState.at) < 0;
     $('log-rows').style.height = (logState.visible.length * LOG_ROW) + 'px';
     // 只看對到的行 with nothing matched would leave a blank list: say so and offer the way back here.
     var none = only && logState.lines.length > 0 && !logState.visible.length;
@@ -2071,15 +2092,18 @@
     $('log-play').disabled = !logState.visible.length;
   }
 
-  function visibleIndex(n) {
-    // `visible` is sorted: binary search instead of indexOf (a held arrow key on a million-line log).
-    var a = logState.visible, lo = 0, hi = a.length - 1;
-    while (lo <= hi) {
+  function visibleInsertionIndex(n) {
+    var a = logState.visible, lo = 0, hi = a.length;
+    while (lo < hi) {
       var mid = (lo + hi) >> 1;
-      if (a[mid] === n) { return mid; }
-      if (a[mid] < n) { lo = mid + 1; } else { hi = mid - 1; }
+      if (a[mid] < n) { lo = mid + 1; } else { hi = mid; }
     }
-    return -1;
+    return lo;
+  }
+
+  function visibleIndex(n) {
+    var i = visibleInsertionIndex(n);
+    return logState.visible[i] === n ? i : -1;
   }
 
   function stepLog(delta) {
@@ -2129,11 +2153,11 @@
   function setLogPlay(on) {
     clearTimeout(logState.play);
     logState.play = null;
-    if (on) {
+    if (on && logState.visible.length) {
       var index = visibleIndex(logState.at);
       if (index < 0 || index >= logState.visible.length - 1) {
         logState.ticking = true;
-        gotoLogLine(logState.visible[0]);    // at the end (or nowhere): start again from the top
+        gotoLogLine(logState.visible[0]);    // at the last line (or nowhere): start again from the top
         logState.ticking = false;
         if (logState.asserts.has(logState.at)) { setLogPlay(false); return; }
       }
@@ -2161,6 +2185,7 @@
     var b = $('log-play');
     b.setAttribute('aria-pressed', String(!!logState.play));
     b.textContent = logState.play ? '⏸ 停止' : '▶ 自動';
+    updateLogButtons();
   }
 
   function gotoLogLine(n) {
@@ -2179,6 +2204,12 @@
     updateLogButtons();
     if (logState.query) { updateLogSearchCount(); }
     var item = logState.map[n], shown = item || (!logState.asserts.has(n) && logItemAt(n));
+    $('log-detail').hidden = false;
+    $('log-detail-title').textContent = '第 ' + n + ' 行全文';
+    $('log-full').textContent = logState.lines[n - 1];
+    var source = item && item.node || {};
+    $('log-source').textContent = item ? (KIND_LABEL[source.kind] || source.kind || '') + ' ' +
+      (source.name || '') + '　' + (logAt(item) || '無檔案位置') : '尚未對到原始碼';
     var alt = $('log-alt');
     if (!item) {
       alt.hidden = false;
@@ -2325,6 +2356,15 @@
       var showBootStart = !$('log-boot-empty').hidden;
       refreshLogRows();
       if (showBootStart) { gotoLogLine(logState.at); }
+      else if (logState.visible.length && logState.at > 0 && visibleIndex(logState.at) < 0) {
+        var playing = !!logState.play;
+        var from = logState.at, i = visibleInsertionIndex(from);
+        var before = logState.visible[i - 1], after = logState.visible[i];
+        var to = after == null || (before != null && from - before < after - from) ? before : after;
+        gotoLogLine(to);
+        toast('已從第 ' + from + ' 行移至第 ' + to + ' 行');
+        if (playing && !logState.asserts.has(to)) { setLogPlay(true); }
+      }
       else { scrollLogTo(logState.at); }
     });
     // Unticking 保留走過的路徑 tidies the canvas right away: only the current line's path stays (plus what
@@ -2386,7 +2426,7 @@
       logState.at = boot.start;
       clearLogMarks();
       clearInspector();
-      $('log-view').hidden = $('log-nomatch').hidden = $('log-alt').hidden = true;
+      $('log-detail').hidden = $('log-view').hidden = $('log-nomatch').hidden = $('log-alt').hidden = true;
       $('log-route').textContent = '';
       $('log-boot-msg').textContent = '第 ' + boot.seq + ' 次開機沒有對到的行';
       $('log-boot-empty').hidden = false;
@@ -2415,7 +2455,7 @@
         $('log-q').focus(); $('log-q').select();
         return;
       }
-      if (ev.target.closest('textarea, input, select, summary')) { return; }
+      if (ev.target.closest('textarea, input, select, summary, #log-detail')) { return; }
       var page = Math.max(1, Math.floor($('log-view').clientHeight / LOG_ROW) - 1);
       var delta = { ArrowUp: -1, ArrowDown: 1, PageUp: -page, PageDown: page }[ev.key];
       if (ev.key === ' ' && !ev.target.closest('button')) {
