@@ -160,6 +160,7 @@
         <div class="cf-log-head">
           <strong>開機 Log</strong>
           <span id="log-stats" class="tb-small tb-muted"></span>
+          <select id="log-boot" class="tb-select tb-select--sm cf-log-boot" title="這份 log 裡的每一次開機（DXE 之後又載入 PEIM＝新的一次）" aria-label="跳到第幾次開機" hidden></select>
           <span class="tb-spacer"></span>
           <label class="cf-inline tb-small"><input type="checkbox" id="log-only">只看對到的行</label>
           <label class="cf-inline tb-small" title="取消時，畫布只留目前這一行的路徑"><input type="checkbox" id="log-keep" checked>保留走過的路徑</label>
@@ -167,7 +168,7 @@
           <button id="log-next" class="tb-btn tb-btn--sm" type="button" title="下一行（↓）" disabled>▼</button>
           <button id="log-play" class="tb-btn tb-btn--sm" type="button" title="自動一行一行往下（空白鍵）" aria-pressed="false" disabled>▶ 自動</button>
           <select id="log-speed" class="tb-select tb-select--sm cf-log-speed" title="自動播放的速度" aria-label="自動播放的速度">
-            <option value="300">快（0.3 秒）</option><option value="1000" selected>每秒一行</option><option value="2500">慢（2.5 秒）</option>
+            <option value="30">極快（同按住方向鍵）</option><option value="100" selected>快（每秒 10 行）</option><option value="300">中（0.3 秒）</option><option value="1000">慢（每秒一行）</option>
           </select>
           <button id="log-load" class="tb-btn tb-btn--sm" type="button">開啟檔案…</button>
           <button id="log-paste" class="tb-btn tb-btn--sm" type="button">貼上</button>

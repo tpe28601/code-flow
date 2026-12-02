@@ -79,12 +79,21 @@ TOOLS = {
         "look like errors (ERROR, failed, exceptions, EFI error names) with the function that printed them, the "
         "modules loaded last, and the tail of the log with each line's function. Start here when asked whether "
         "a log has a problem; then use read_code / callers / trace on the functions it names, and call again "
-        "with `around` to see the lines around one line number.",
+        "with `around` to see the lines around one line number. A capture holding several boots is split into "
+        "boots (a PEIM loaded after DXE drivers = a new boot): `boots` gives each boot's line range, cold/warm, "
+        "PEIM and driver counts, last drivers, and `recurringAsserts` says in how many boots each ASSERT came "
+        "back (every boot = reproducible). Every ASSERT / problem line carries its `boot`. Pass `boot` for that "
+        "boot's full driver load order.",
         {"path": {"type": "string", "minLength": 1, "maxLength": 1024,
                   "description": "Path of the log file on this computer"},
          "log": {"type": "string", "minLength": 1, "maxLength": 2000000,
                  "description": "Log text, when there is no file"},
-         "tail": integer(1, 400), "around": integer(1, 10**8), "window": integer(1, 200)}),
+         "tail": integer(1, 400), "around": integer(1, 10**8), "window": integer(1, 200),
+         "boot": integer(1, 10000),
+         "marker": {"type": "string", "minLength": 1, "maxLength": 200,
+                    "description": "Regex counted per boot, e.g. the platform's BIOS banner (one per boot expected)"},
+         "ignore": {"type": "string", "minLength": 1, "maxLength": 200,
+                    "description": "Regex of lines that are never problems (terminal program menus and the like)"}}),
 }
 
 
@@ -213,7 +222,8 @@ class Server:
             return result
         if name == "analyze_log":
             return flow.analyze_log(args.get("path"), args.get("log"), args.get("tail", 40), args.get("around"),
-                                    args.get("window", 20))
+                                    args.get("window", 20), boot=args.get("boot"), marker=args.get("marker"),
+                                    ignore=args.get("ignore"))
         raise ToolError("UNKNOWN_TOOL", name)
 
 

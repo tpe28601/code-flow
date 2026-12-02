@@ -34,6 +34,15 @@ def canon(word):
     return f"0x{num:x}"
 
 
+LOG_NEWLINE = re.compile(r"\r\n|\r|\n")
+
+
+def split_log(text):
+    """Log lines the way an editor numbers them: CRLF, LF and a lone CR each end a line (Round-12 D1).
+    Form feeds and other controls do not (splitlines() would break on those and shift the numbers)."""
+    return LOG_NEWLINE.split(text)
+
+
 class Flow:
     def __init__(self, data, platform):
         self.platform = platforms.get(data, platform)
@@ -419,12 +428,25 @@ class Flow:
                          r"\b(?:Not Found|Unsupported|Device Error|Time ?out|Out of Resources|Access Denied|Aborted|"
                          r"Security Violation|Invalid Parameter|Load Error)\b|\bhang", re.I)
 
-    def analyze_log(self, path=None, text=None, tail=40, around=None, window=20, problems=60):
+    def analyze_log(self, path=None, text=None, tail=40, around=None, window=20, problems=60, boot=None,
+                    marker=None, ignore=None):
         """A whole DEBUG log in one call, summarised for an agent: where it stopped (the last line, the
         module loaded last, the last line that maps to code), every ASSERT, the lines that look like
         errors with the function that printed them, the modules loaded last, and the tail (or the lines
-        around one line number) with their functions. Any size: read and mapped in pieces."""
-        from code_flow import logmap
+        around one line number) with their functions. Any size: read and mapped in pieces.
+
+        A log with several boots is split into them (`boots`): type, PEIM / driver counts, where each
+        stopped, and which ASSERT came back in how many boots. `boot=N` adds that boot's full driver load
+        order. `marker` (a regex such as the platform banner) is counted per boot; lines matching `ignore`
+        (terminal menus and the like) never count as problems."""
+        from code_flow import boots as bootsplit, logmap
+        import bisect
+        try:
+            ignore_re = re.compile(ignore) if ignore else None
+            if marker:
+                re.compile(marker)
+        except re.error as exc:
+            raise ToolError("INVALID_ARGUMENTS", f"正規表示式寫錯了：{exc}")
         if path:
             source = Path(path).expanduser()
             if not source.is_file():
@@ -434,13 +456,13 @@ class Flow:
             text = source.read_bytes().decode("utf-8", "replace")
         if not isinstance(text, str) or not text.strip():
             raise ToolError("INVALID_ARGUMENTS", "需要 log 檔路徑或內容。")
-        lines = text.split("\n")
+        lines = split_log(text)
         if lines and lines[-1] == "":
             lines.pop()
         matcher = logmap.matcher_for(self.conn, self.db_file)
         total, counts, state = len(lines), {}, None
         mapped = {}                    # line number -> item, only for the lines this summary shows
-        asserts, found, loads, last = [], [], [], None
+        asserts, found, loads, last, raw_asserts = [], [], [], None, []
         tail = max(1, min(int(tail or 40), 400))
         window = max(1, min(int(window or 20), 200))
         wanted = set(range(max(1, total - tail + 1), total + 1))
@@ -460,11 +482,20 @@ class Flow:
                 if item["n"] in wanted:
                     mapped[item["n"]] = item
             for k, raw in enumerate(lines[start:start + 50000], start + 1):
-                if self.PROBLEM.search(raw[:1000]):
+                if "ASSERT" in raw and bootsplit.ASSERT.search(raw[:1000]):
+                    raw_asserts.append(k)
+                    del raw_asserts[:-50]
+                    continue
+                if self.PROBLEM.search(raw[:1000]) and not bootsplit.SESSION.search(raw[:1000]) \
+                        and not (ignore_re and ignore_re.search(raw[:1000])):
                     found.append(k)
                     del found[:-problems]
         # Error-looking lines outside the tail: map each on its own (without the running module, which
         # only breaks ties, so a few may stay "not sure").
+        # An ASSERT the mapper could not tie to a source file still counts as an ASSERT.
+        mapped_asserts = {a["n"] for a in asserts}
+        found = sorted(set(found) | {n for n in raw_asserts if n not in mapped_asserts})
+        del found[:-problems]
         extra = {}
         for n in found:
             if n not in mapped:
@@ -502,13 +533,39 @@ class Flow:
                               "lastMapped": show(last["n"], last) if last else None,
                               "lastLoaded": show(loads[-1]["n"], loads[-1]) if loads else None,
                               "phase": (state or {}).get("phase", "")},
-                  "asserts": [dict(show(a["n"], a), expr=a.get("expr", "")) for a in asserts],
-                  "problems": [show(n) for n in found],
+                  "asserts": sorted([dict(show(a["n"], a), expr=a.get("expr", "")) for a in asserts] +
+                                    [show(n) for n in raw_asserts if n not in mapped_asserts],
+                                    key=lambda a: a["n"])[-50:],
+                  "problems": [show(n) for n in found if n not in raw_asserts],
                   "recentLoads": [show(a["n"], a) for a in loads[-10:]],
                   "tail": [show(n) for n in range(max(1, total - tail + 1), total + 1)]}
         if around:
             lo, hi = max(1, int(around) - window), min(total, int(around) + window)
             result["around"] = [show(n) for n in range(lo, hi + 1)]
+        split = bootsplit.split_boots(lines, marker, self.PROBLEM, ignore_re)
+        starts = [b["lineStart"] for b in split["boots"]]
+
+        def boot_of(n):
+            k = bisect.bisect_right(starts, n)
+            return k if k else None
+        for key in ("asserts", "problems", "tail", "recentLoads"):
+            for row in result[key]:
+                row["boot"] = boot_of(row["n"])
+        detail = None
+        for b in split["boots"]:
+            b["problems"] = len(b["problems"])
+            if boot and b["seq"] == int(boot):
+                detail = dict(b)
+            del b["driverOrder"]
+        if len(split["boots"]) > 60:
+            # Hundreds of boots (a soak test): the first and last 30, the middle by count only.
+            split["omitted"] = len(split["boots"]) - 60
+            split["boots"] = split["boots"][:30] + split["boots"][-30:]
+        result["boots"] = split
+        if boot:
+            if not detail:
+                raise ToolError("NOT_FOUND", f"沒有第 {boot} 次開機（這份 log 共 {split['count']} 次）。")
+            result["bootDetail"] = detail
         return result
 
     def source_path(self, ref=None, file=None, line=None):
@@ -616,9 +673,7 @@ class Flow:
         from code_flow import logmap
         if not isinstance(text, str) or not text.strip():
             raise ToolError("INVALID_ARGUMENTS", "需要 log 內容。")
-        # Split only on \n (like the page does): splitlines() also breaks on form feeds and other controls
-        # that serial logs carry, which would shift every line number after them.
-        lines = text.split("\n")
+        lines = split_log(text)
         if lines and lines[-1] == "":
             lines.pop()
         matcher = logmap.matcher_for(self.conn, self.db_file)

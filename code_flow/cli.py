@@ -48,6 +48,7 @@ def parser():
     index.add_argument("--platform", required=True)
     index.add_argument("--finish", action="store_true",
                        help="Only swap in an index that was built but could not replace a locked flow.db")
+    index.add_argument("--keep", type=int, help="How many databases to keep, the new one included (default 2)")
     log = commands.add_parser("import-bootlog", parents=[common], help="Use a DEBUG boot log as dispatch order")
     log.add_argument("--platform", required=True)
     log.add_argument("file", type=Path)
@@ -60,6 +61,9 @@ def parser():
     alog.add_argument("--platform", required=True)
     alog.add_argument("--tail", type=int, default=40)
     alog.add_argument("--around", type=int)
+    alog.add_argument("--boot", type=int, help="Also list the full driver load order of boot N")
+    alog.add_argument("--marker", help="Regex counted per boot (e.g. the platform banner: one per boot expected)")
+    alog.add_argument("--ignore", help="Regex of lines that never count as problems (terminal menus...)")
     alog.add_argument("file", type=Path)
     query = commands.add_parser("query", parents=[common], help="Run a query (same as the MCP tools)")
     query.add_argument("tool", choices=QUERY_TOOLS)
@@ -130,11 +134,12 @@ def execute(args):
         record = platforms.get(data, args.platform)
         if getattr(args, "finish", False):
             from code_flow.indexer import finish
-            return finish(platforms.db_path(data, args.platform))
+            return finish(platforms.db_path(data, args.platform),
+                          keep=args.keep or record.get("limits", {}).get("keep_dbs", 2))
 
         def progress(stage, message):
             print(f"[{stage}] {message}", file=sys.stderr, flush=True)
-        return Indexer(record, platforms.db_path(data, args.platform), progress).run()
+        return Indexer(record, platforms.db_path(data, args.platform), progress, keep=args.keep).run()
     if command == "import-bootlog":
         return bootlog.import_log(data, args.platform, args.file)
     if command == "map-log":
@@ -148,7 +153,8 @@ def execute(args):
         from code_flow.query import Flow
         flow = Flow(data, args.platform)
         try:
-            return flow.analyze_log(str(args.file), tail=args.tail, around=args.around)
+            return flow.analyze_log(str(args.file), tail=args.tail, around=args.around, boot=args.boot,
+                                    marker=args.marker, ignore=args.ignore)
         finally:
             flow.close()
     if command == "query":

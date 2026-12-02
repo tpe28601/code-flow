@@ -3,7 +3,7 @@
 把一個 BIOS（EDK2）平台**實際建置**的程式，整理成一份開機流程資料庫（SQLite），提供：
 
 - **網頁流程圖**：沿著 SEC → PEI → DXE → BDS 展開模組、函式、Protocol／PPI 和 Event callback。「SMM 模式」可另外查看系統管理模式的模組和 SMI handler。單擊選取，雙擊（或 Enter）展開下游；細節面板（空白鍵）固定有「展開下游／展開上游／展開上下游一層」三個按鈕，在原位展開、原位收合，另有關係清單、無法解析的呼叫。階段列是「跳到階段」：在目前畫布上跳過去，要只看該階段按「只看 DXE」。搜尋結果點一下就加入畫布並接上相關節點（已在畫布上的顯示「定位」），只想看細節按「預覽」。網址會帶目前畫面，可以直接貼給同事；畫布上的操作都可用「復原」還原。
-- **Log 播放器**：網頁上按「Log」貼上或開啟 DEBUG 序列埠 log，每一行會對回印出它的函式（檔案:行號），用 ↑／↓ 逐行切換，或按「▶ 自動」（空白鍵）一行行自己往下跑，遇到 ASSERT 停下；畫布同步標出目前跑到哪、從開機階段一路走到這裡的路徑。載入後先停在最後一個 ASSERT，沒有就停在最後一行有對到的地方。
+- **Log 播放器**：網頁上按「Log」貼上或開啟 DEBUG 序列埠 log，每一行會對回印出它的函式（檔案:行號），用 ↑／↓ 逐行切換，或按「▶ 自動」（空白鍵）一行行自己往下跑（最快和按住方向鍵一樣），遇到 ASSERT 停下；一份 log 有好幾次開機時，「開機 N 次」選單列出每一次（冷／暖開機、行範圍、PEIM／DXE 數、ASSERT 數），選了就跳過去；畫布同步標出目前跑到哪、從開機階段一路走到這裡的路徑。載入後先停在最後一個 ASSERT，沒有就停在最後一行有對到的地方。
 - **開檔**：函式節點的細節面板有「以 Code 開啟」（跳到該行）和「在檔案總管顯示」。
 - **MCP server**：給 OpenCode 等 code agent 查詢，依問題單找到正確的 code，不會跑到其他平台的副本。
 - **CLI**：建索引、查詢、匯入開機 log、把 log 對回程式碼。
@@ -68,6 +68,10 @@ Run-CLI.bat analyze-log --platform PlatformA --around 120345 C:\logs\boot.log
 ```
 
 會列出：最後一行有對到的函式與當時的模組／階段、所有 ASSERT、疑似錯誤的行（ERROR、失敗、例外、EFI 錯誤碼等）、最後載入的幾個模組，以及結尾幾十行各自對到的函式；`--around N` 另外列出第 N 行前後。
+
+一份擷取裡有好幾次開機時，`boots` 會分開統計：DXE driver 載入之後又出現 `Loading PEIM at` 就是新的一次開機（EDK2 core 固定字串，不靠機種 banner 或行距）。每次開機列出行範圍、冷／暖開機（有一行剛好是 `Cold boot`＝做了記憶體訓練）、PEIM 與 DXE driver 數、最先與最後載入的 driver、跟載入最多的那次比少了哪些 driver；`recurringAsserts` 說明同一個 ASSERT 出現在幾次開機裡（例如 3/5）；每一筆 ASSERT／問題行都標了 `boot`。`--boot N` 會列出第 N 次開機完整的 driver 載入順序；`--marker "BIOS version \["` 會統計每次開機有幾行符合（banner 應該剛好一行）；`--ignore "^Press \w to"` 讓終端機選單之類的行不算問題行。終端機重新連線的標頭（`=~=~=~=`）算擷取 session，不算開機，也不算問題行。
+
+log 的行號跟編輯器一致：CRLF、LF、單獨的 CR 都算換行（form feed 等控制字元不算）。
 
 網頁的 log 面板最大 256 MB，會分段比對並顯示進度（每段 30 萬行），一百萬行左右約半分鐘。`map-log` 會把**每一行**的結果都印出來，只適合幾萬行以內；大份 log 請用 `analyze-log`（或 MCP 的 `analyze_log`），它讀完整份但只回傳摘要。比對時間大致跟「有對到的行數」成正比。比對方式：索引裡的 debug 字串轉成比對規則（`%a %r %x %d` 等換成萬用字元），同一段文字出現在好幾處時，依當時正在載入的模組（`Loading driver X.efi`）、行裡的函式名稱來判斷，其他可能列為候選。需要 DEBUG build 的 log；沒有印字的位置（例如當機前最後一段）只能停在最後一行有對到的地方。
 
@@ -144,11 +148,11 @@ opencode mcp add --global
 - 預編譯的 `.lib`（INF 只有 `[Binaries] LIB|...`，或 `STATIC_LIBRARY_FILES` 裡沒有模組產出的 `.lib`）沒有原始碼，不在索引裡；`index` 的 warnings 會列出有哪些。
 - 不在索引範圍：DSC／FDF 本身（PCD 值只取自各模組的 AutoGen.h，`_PCD_VALUE_*` 也收在 `defines` 表）、ACPI、VFR／HFR、UNI、只有二進位的模組、函式型巨集展開出來的呼叫，以及執行時才決定的索引、handle 和欄位值。`calls` 邊代表程式碼裡的呼叫，不代表執行時一定會跑到。
 - 映像內容報告：判斷的是「這段程式在這個平台會不會執行」，不是「檔案實體在不在 ROM 裡」。FD 範圍外的 FV（`fvsOutside`）不會被派發，裡面的模組不列入索引，記在 `image.outside_skipped`，warnings 另列名單。模組的 GUID 在映像裡找不到（建置時改過 GUID）時，用檔名對回映像裡的檔案，前提是那個檔案沒有被其他模組的 GUID 認走（`image.guid_mismatch_name_matched`）。
-- `#define A_c B` 這種把函式改名的巨集：節點用實際編譯出來的名稱 B，原本寫的名稱存在 `writtenAs`；只有在目前條件下唯一成立的那個定義才算。
+- `#define A_c B` 這種把函式改名的巨集：節點用實際編譯出來的名稱 B，原本寫的名稱存在 `writtenAs`；只有在目前條件下唯一成立的那個定義才算。條件判斷不出來時，改看建置輸出裡的連結 map（`*.map`，含 FV 的 map）：map 裡只有 B、沒有 A_c 就用 B（`functions.macro_renamed_by_map`）；反過來 map 證明仍是 A_c 時不改名。沒有 map 又判斷不出的會列在 warnings。
 - 函式庫有多個實作（例如 SMM 版與 DXE 版）時，目前依 DSC 解出來的那一份連結，還沒有依宿主模組型別分別選。
 - 開檔按鈕：「以 Code 開啟」用環境變數 `CODE_FLOW_EDITOR` 指定的編輯器，沒有就找 PATH 裡的 `code`（VS Code），以 `-g 檔案:行號` 開啟；都沒有時會提示。只能開建置集內、repo 底下的檔案。
 - 同名函式候選超過 `max_edges_per_name`（預設 5）時不連線，記到「無法解析」。
-- 每次 index 會寫一個新的 `flow-<時間>.db`，再把 `current.txt` 指過去，不會覆蓋正在被讀的檔案，所以重建時不用關掉網頁或 OpenCode。舊的資料庫沒人用時會在下次 index 刪掉；還被開著的會先留著。網頁和 MCP 每次查詢才開資料庫，查完就關。`index --finish` 只在最後一步（寫 `current.txt`）失敗、留下 `flow.db.tmp` 時才需要。
+- 每次 index 會寫一個新的 `flow-<時間>.db`，再把 `current.txt` 指過去，不會覆蓋正在被讀的檔案，所以重建時不用關掉網頁或 OpenCode。預設保留最新的 2 份（新的一份加上前一份，方便前後版本比對），更舊的沒人用時刪掉，還被開著的會先留著；份數用 `index --keep N` 或 platform.json `limits.keep_dbs` 調整。網頁和 MCP 每次查詢才開資料庫，查完就關。`index --finish` 只在最後一步（寫 `current.txt`）失敗、留下 `flow.db.tmp` 時才需要。
 - 資料庫超過 `max_db_mb`（預設 2048 MB）時停止並回報是哪個階段。兩個上限在 `%LOCALAPPDATA%\DevToolbox\code-flow\platforms\<名稱>\platform.json` 的 `limits`。
 
 ## 測試

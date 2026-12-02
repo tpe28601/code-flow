@@ -1764,7 +1764,7 @@
 
   // ---- 開機 log 對照：一行一行看 log，畫布標出那一行是哪裡印的 ----
   var LOG_ROW = 20, LOG_MAX_BYTES = 256 * 1024 * 1024;
-  var logState = { play: null, ticking: false, lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, stats: '', platform: '' };
+  var logState = { play: null, ticking: false, lines: [], map: {}, order: [], visible: [], at: -1, routes: {}, added: new Set(), token: 0, loadToken: 0, stats: '', platform: '', boots: [] };
 
   function logOpen() { return !$('log-panel').hidden; }
 
@@ -1821,7 +1821,7 @@
     // Its own counter: stepping through the old log while this one is mapped must not discard the result.
     var platform = state.platform, token = ++logState.loadToken;
     setLogPlay(false);
-    var lines = text.split(/\r?\n/);
+    var lines = text.split(/\r\n|\r|\n/);   // like an editor: a lone CR ends a line too
     if (lines.length && lines[lines.length - 1] === '') { lines.pop(); }
     // A long log goes in pieces: each answer stays small, and the stats line shows how far it got.
     var CHUNK = 20000, items = [], counts = {}, mapped = 0, truncated = false, carry = null;
@@ -1853,7 +1853,7 @@
       logState.at = -1;
       logState.stats = $('log-stats').textContent = '共 ' + r.total + ' 行，對到 ' + r.matched + ' 行（模組載入 ' + (counts.load || 0) +
         '、訊息 ' + (counts.string || 0) + (counts.assert ? '、ASSERT ' + counts.assert : '') + '）' +
-        (r.truncated ? '，太長只比對了前段' : '');
+        (r.truncated ? '，太長只比對了前段' : '') + showBoots(splitBoots(lines));
       showLogInput(false);
       $('log-empty').hidden = true;
       $('log-view').hidden = false;
@@ -1869,6 +1869,64 @@
       $('log-stats').textContent = (logState.stats ? logState.stats + '。' : '') + '新的 log 比對失敗';
       showError(err);
     });
+  }
+
+  // Several boots in one capture: a PEIM loaded after DXE drivers starts the next boot (EDK2 core lines,
+  // any platform). A line that is exactly "Cold boot" means memory was trained: a cold boot.
+  var BOOT_PEIM = /Loading PEIM at /, BOOT_DRIVER = /Loading driver at 0x[0-9A-Fa-f]+ EntryPoint=0x[0-9A-Fa-f]+ (\S+?)(?:\.efi)?\s*$/i,
+    BOOT_COLD = /^\s*Cold boot\s*$/i, BOOT_SESSION = /=~=~=~=~=/;
+  function splitBoots(lines) {
+    var boots = [], cur = null, dxe = false;
+    function start(i) {
+      cur = { seq: boots.length + 1, start: i + 1, cold: false, peims: 0, drivers: 0, asserts: 0, last: '' };
+      boots.push(cur);
+      dxe = false;
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].length > 1000 ? lines[i].slice(0, 1000) : lines[i];
+      if (BOOT_SESSION.test(line)) { continue; }
+      if (line.indexOf('Loading PEIM') >= 0 && BOOT_PEIM.test(line)) {
+        if (!cur || dxe) { start(i); }
+        cur.peims++;
+        continue;
+      }
+      var m = line.indexOf('Loading driver') >= 0 && BOOT_DRIVER.exec(line);
+      if (m) {
+        if (!cur) { start(i); }
+        dxe = true; cur.drivers++; cur.last = m[1];
+        continue;
+      }
+      if (!cur) { continue; }
+      if (BOOT_COLD.test(line)) { cur.cold = true; }
+      if (line.indexOf('ASSERT') >= 0 && /\bASSERT\b/.test(line)) { cur.asserts++; }
+    }
+    boots.forEach(function (b, k) { b.end = k + 1 < boots.length ? boots[k + 1].start - 1 : lines.length; });
+    return boots;
+  }
+
+  function showBoots(boots) {
+    logState.boots = boots;
+    var sel = $('log-boot');
+    sel.hidden = !boots.length;
+    if (!boots.length) { sel.innerHTML = ''; return ''; }
+    var cold = boots.filter(function (b) { return b.cold; }).length;
+    var broken = boots.filter(function (b) { return b.asserts; }).length;
+    sel.innerHTML = '<option value="">開機 ' + boots.length + ' 次（冷 ' + cold + '、暖 ' + (boots.length - cold) + '）</option>' +
+      boots.map(function (b) {
+        return '<option value="' + b.start + '" title="' + esc('最後載入 ' + (b.last || '（無）')) + '">#' + b.seq + ' ' +
+          (b.cold ? '冷' : '暖') + '｜行 ' + b.start + '–' + b.end + '｜PEIM ' + b.peims + '、DXE ' + b.drivers +
+          (b.asserts ? '｜⚠ ASSERT ' + b.asserts : '') + '</option>';
+      }).join('');
+    return '；開機 ' + boots.length + ' 次' + (broken ? '，' + broken + ' 次有 ASSERT' : '');
+  }
+
+  function bootAt(n) {
+    var b = logState.boots || [], lo = 0, hi = b.length - 1, found = null;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      if (b[mid].start <= n) { found = b[mid]; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return found;
   }
 
   function refreshLogRows() {
@@ -1919,9 +1977,20 @@
     $('log-play').disabled = !logState.visible.length;
   }
 
+  function visibleIndex(n) {
+    // `visible` is sorted: binary search instead of indexOf (a held arrow key on a million-line log).
+    var a = logState.visible, lo = 0, hi = a.length - 1;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      if (a[mid] === n) { return mid; }
+      if (a[mid] < n) { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return -1;
+  }
+
   function stepLog(delta) {
     if (!logState.visible.length) { return; }
-    var index = logState.visible.indexOf(logState.at);
+    var index = visibleIndex(logState.at);
     if (index < 0) {
       // The current line is hidden by the filter: continue from the nearest visible line.
       index = logState.visible.findIndex(function (n) { return n > logState.at; });
@@ -1966,23 +2035,26 @@
     clearTimeout(logState.play);
     logState.play = null;
     if (on) {
-      var index = logState.visible.indexOf(logState.at);
+      var index = visibleIndex(logState.at);
       if (index < 0 || index >= logState.visible.length - 1) {
         logState.ticking = true;
         gotoLogLine(logState.visible[0]);    // at the end (or nowhere): start again from the top
         logState.ticking = false;
       }
+      var pos = -1;
       var tick = function () {
-        var i = logState.visible.indexOf(logState.at);
+        // Remember where we were: indexOf over a million-line log on every tick is what slows playing down.
+        var i = logState.visible[pos] === logState.at ? pos : visibleIndex(logState.at);
         if (!logOpen() || i < 0 || i >= logState.visible.length - 1) { setLogPlay(false); return; }
         logState.ticking = true;
         stepLog(1);
         logState.ticking = false;
+        pos = logState.visible[i + 1] === logState.at ? i + 1 : -1;
         var item = logState.map[logState.at];
         if (item && item.kind === 'assert') { setLogPlay(false); toast('停在 ASSERT（第 ' + item.n + ' 行）。'); return; }
-        logState.play = setTimeout(tick, +$('log-speed').value || 1000);
+        logState.play = setTimeout(tick, +$('log-speed').value || 100);
       };
-      logState.play = setTimeout(tick, +$('log-speed').value || 1000);
+      logState.play = setTimeout(tick, +$('log-speed').value || 100);
     }
     var b = $('log-play');
     b.setAttribute('aria-pressed', String(!!logState.play));
@@ -1992,6 +2064,10 @@
   function gotoLogLine(n) {
     if (!logState.ticking && logState.play) { setLogPlay(false); }
     logState.at = n;
+    if (logState.boots && logState.boots.length) {
+      var inBoot = bootAt(n);
+      $('log-boot').value = inBoot ? String(inBoot.start) : '';
+    }
     scrollLogTo(n);
     renderLogRows();
     updateLogButtons();
@@ -2132,6 +2208,14 @@
     $('log-next').addEventListener('click', function () { stepLog(1); });
     $('log-play').addEventListener('click', function () { setLogPlay(!logState.play); $('log-view').focus(); });
     $('log-speed').addEventListener('change', function () { if (logState.play) { setLogPlay(true); } });
+    $('log-boot').addEventListener('change', function () {
+      var n = +$('log-boot').value;
+      if (!n) { return; }
+      // In 只看對到的行 the boot's first line may be hidden: go to the first shown line inside that boot.
+      var i = logState.visible.findIndex(function (v) { return v >= n; });
+      if (i >= 0) { gotoLogLine(logState.visible[i]); }
+      $('log-view').focus();
+    });
     $('log-view').addEventListener('scroll', function () { requestAnimationFrame(renderLogRows); });
     $('log-rows').addEventListener('click', function (ev) {
       var row = ev.target.closest('[data-n]');
@@ -2471,7 +2555,7 @@
       setLogPlay(false);
       logState.stats = '';
       logState.lines = []; logState.map = {}; logState.order = []; logState.visible = []; logState.at = -1;
-      $('log-view').hidden = true; $('log-empty').hidden = false; $('log-nomatch').hidden = true; $('log-alt').hidden = true; $('log-stats').textContent = '';
+      $('log-view').hidden = true; $('log-empty').hidden = false; $('log-nomatch').hidden = true; $('log-alt').hidden = true; $('log-stats').textContent = ''; showBoots([]);
       clearInspector();
       search();
       try { localStorage.setItem('cf.platform', state.platform); } catch (e) { /* ignore */ }

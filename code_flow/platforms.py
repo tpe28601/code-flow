@@ -6,7 +6,7 @@ import shutil
 
 from code_flow.paths import ToolError, read_json, valid_name, write_json
 
-DEFAULT_LIMITS = {"max_db_mb": 2048, "max_edges_per_name": 5}
+DEFAULT_LIMITS = {"max_db_mb": 2048, "max_edges_per_name": 5, "keep_dbs": 2}
 
 
 def folder(data, name):

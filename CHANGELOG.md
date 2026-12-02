@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.7] - 2026-12-02
+
+log 開機次數與順序統計，並依第 12 輪實機驗證修正。
+
+### Added
+- `analyze-log`／MCP `analyze_log` 依開機分段（`boots`）：DXE driver 載入之後又出現 `Loading PEIM at` 就是新的一次開機。每次開機列出行範圍、冷／暖開機、PEIM 與 DXE driver 數、最先與最後載入的 driver、跟載入最多的那次比少了哪些 driver；`recurringAsserts` 說明同一個 ASSERT 出現在幾次開機裡；每筆 ASSERT／問題行標上 `boot`。`--boot N` 列出那次開機完整的 driver 載入順序，`--marker` 統計每次開機符合的行數（例如 banner），`--ignore` 排除不算問題的行。超過 60 次開機時只列前後各 30 次。
+- 網頁 log 面板的「開機 N 次」選單：每次開機的冷／暖、行範圍、PEIM／DXE 數、ASSERT 數，選了就跳過去；逐行看時選單跟著顯示目前在第幾次開機。
+- 自動播放加「極快」（約每秒 30 行，同按住方向鍵），預設改為每秒 10 行。
+- `index --keep N`／`limits.keep_dbs`：重建時保留幾份資料庫，預設 2 份（含前一份），方便前後版本比對（Round-12 B）。
+- 計數器 `functions.macro_renamed_by_map`、`functions.macro_rename_rejected_by_map`、`maps.files`、`maps.symbols`、`members.console_field`。
+
+### Fixed
+- `#define A_c B` 改名在條件判斷不出來時，用建置輸出的連結 map 決定函式名稱；判斷不出又沒有 map 的會列在 warnings（#79，Round-12 A1）。
+- GUID 欄位守衛找「最內層、有比對這個物件 GUID 的 `if`」：`else if (CompareGuid (SdMmc))` 裡面再包一層 `if (SubType == SD)` 時，不再退回看整個函式的所有 GUID（#75，Round-12 A2）。
+- console 介面經過結構欄位或 `OUT` 參數轉手（`HandleProtocol (gST->ConsoleInHandle, …, &Dev->TextInEx)`、`*Out = Dev->TextInEx;`、`Assign (Dev, &mKeyEx)`）也追得到；只被 console 介面設定過的欄位，經由它的成員呼叫也只連 console splitter（#65，Round-12 A3）。
+- builder 建的物件是檔案層級變數（在初始化函式裡 `Build…(&mAccess)`，用的地方再 `Acc = (T *) &mAccess`）時，也用 builder 指派的函式，不再按成員名稱猜（Round-12 A4）。轉型後的 `varAssigns` 來源也會先拿掉轉型。
+- log 行號與編輯器一致：單獨的 CR 也算換行（之前只認 LF，遇到 CR-only 換行的 log 行號會比編輯器少）（Round-12 D1）。
+- 沒對到原始檔的 ASSERT 行也列在 `asserts`；ASSERT 不再重複列在 `problems`。終端機重新連線的標頭不算問題行（Round-12 D2）。
+- 自動播放與方向鍵在大 log 上不再每一步都從頭找目前位置。
+
 ## [0.4.6] - 2026-12-02
 
 大份 log 整份都能比對、log 播放器自動模式與開檔按鈕、給 agent 的 log 摘要，並依第 11 輪實機驗證修正連線。

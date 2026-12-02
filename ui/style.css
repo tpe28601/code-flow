@@ -237,3 +237,4 @@ body.cf-max .cf-log { --cf-log-h: 30vh; }
 @media (max-width: 700px) { .cf-log { --cf-log-h: 40vh; } .cf-log-to { display: none; } }
 .cf-open-row { display: flex; gap: var(--tb-space-2); margin: 4px 0 var(--tb-space-2); flex-wrap: wrap; }
 .cf-log-speed { width: auto; }
+.cf-log-boot { width: auto; max-width: 22rem; }

@@ -58,6 +58,45 @@ class Base(unittest.TestCase):
         cls.tmp.cleanup()
 
 
+class LinkerMapRenameTests(unittest.TestCase):
+    """#79 / Round-12 A1: when the preprocessor cannot tell which `#define name_c name` holds, the build's
+    linker map decides the name the function was linked under."""
+
+    def run_index(self, with_map):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, repo = Path(tmp) / "data", make_repo(Path(tmp))
+            lib = repo / "MdePkg/Library/BaseLib/BaseLib.c"
+            lib.write_text(lib.read_text(encoding="utf-8") +
+                           "\n#if FixedPcdGetBool (PcdSampleNotBuilt)\n#define hash_step_c hash_step_c\n#else\n"
+                           "#define hash_step_c hash_step\n#endif\n"
+                           "int hash_step_c (int x)\n{\n  return x;\n}\n", encoding="utf-8")
+            if with_map:
+                out = repo / "_build/PlatformA/DEBUG_SAMPLE/X64/PlatformA/CpuDxe/CpuDxe/DEBUG"
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "CpuDxe.map").write_text(
+                    " Address         Publics by Value              Rva+Base               Lib:Object\n"
+                    " 0001:00000000       InitializeCpuDxe           0000000000000240 f   CpuDxe.obj\n"
+                    " 0001:00000100       hash_step                  0000000000000340 f   BaseLib:BaseLib.obj\n",
+                    encoding="utf-8")
+            platforms.add(data, "PlatformA", repo, "_build/PlatformA/DEBUG_SAMPLE", "PlatformA/PlatformA.fdf",
+                          packages_path="Override")
+            meta = Indexer(platforms.get(data, "PlatformA"), platforms.db_path(data, "PlatformA")).run()
+            flow = Flow(data, "PlatformA")
+            try:
+                names = {r[0] for r in flow.conn.execute("SELECT name FROM nodes WHERE name LIKE 'hash_step%'")}
+            finally:
+                flow.close()
+            return meta, names
+
+    def test_map_decides_an_undecided_rename(self):
+        meta, names = self.run_index(False)
+        self.assertEqual(names, {"hash_step_c"})
+        self.assertTrue(any("hash_step_c" in w for w in meta["warnings"]))
+        meta, names = self.run_index(True)
+        self.assertEqual(names, {"hash_step"})
+        self.assertEqual(meta["stats"].get("functions.macro_renamed_by_map"), 1)
+
+
 class ImageReportTests(unittest.TestCase):
     """#76: a module that is built but not in the flash image is left out; the image gives FV and order."""
 
@@ -962,6 +1001,17 @@ class MemberResolutionTests(unittest.TestCase):
         ix.stage_members()
         self.assertNotIn("ShimWrite", {d for s, d, c in edges if s == "Hda"})
         self.assertEqual({d for s, d, c in edges if s == "DciEn"}, {"SbAndThenOr8"})
+        # A4: no caller; the local pointer points at a file-level object an init function built.
+        ix.fn_info["DciEn"]["params"] = []
+        ix.fn_info["DciEn"]["varAssigns"] = {"Acc": "(REG_ACCESS *) &mDciAccess"}
+        ix.fn_info["DciInit"]["calls"] = [{"name": "BuildSb", "args": ["1", "&mDciAccess"], "line": 2}]
+        ix.fn_info["DciInit"]["module"] = "dci"
+        for attr in ("_assigns_by_fn", "_calls_by_arg", "_co_linked"):
+            ix.__dict__.pop(attr, None)
+        ix.modules["dci"]["libIds"] = ["sb", "pcie"]
+        edges.clear()
+        ix.stage_members()
+        self.assertEqual({d for s, d, c in edges if s == "DciEn"}, {"SbAndThenOr8"})
 
     def test_conditional_duplicate_and_comment_table_names(self):
         ix = Indexer.__new__(Indexer)
@@ -1127,6 +1177,16 @@ class MemberResolutionTests(unittest.TestCase):
         ix.fn_consts["AtaInquiry"] = {"Interface": "EFI_DISK_INFO_AHCI_INTERFACE_GUID"}
         self.assertEqual(ix.guid_field_guard("Desc", "e.c", {"line": 6}, ["DiskInfo"], {"AtaInquiry", "ScsiInquiry"}),
                          {"ScsiInquiry"})
+        # A2: the call sits in a nested `if` without a GUID test inside the SdMmc branch.
+        ix.raw_lines["n.c"] = ["VOID Desc2 (VOID) {",
+                               "  if (CompareGuid (&DiskInfo->Interface, &gEfiDiskInfoAhciInterfaceGuid)) {",
+                               "    DiskInfo->Identify (DiskInfo, B, &S);",
+                               "  } else if (CompareGuid (&DiskInfo->Interface, &gEfiDiskInfoSdMmcInterfaceGuid)) {",
+                               "    if (DevicePathSubType (Dp) == MSG_SD_DP) {",
+                               "      Status = DiskInfo->Inquiry (DiskInfo, &Cid, &Size);", "    }", "  }", "}"]
+        ix.fn_info["Desc2"] = {"module": "u", "file": "n.c", "line": 1, "end": 9}
+        self.assertEqual(ix.guid_field_guard("Desc2", "n.c", {"line": 6}, ["DiskInfo"], {"AtaInquiry", "SdInquiry"}),
+                         {"SdInquiry"})
         self.assertEqual(indexer_mod.guid_key("gEfiDiskInfoScsiInterfaceGuid"),
                          indexer_mod.guid_key("EFI_DISK_INFO_SCSI_INTERFACE_GUID"))
 
@@ -1194,6 +1254,26 @@ class MemberResolutionTests(unittest.TestCase):
         ix.fn_info = {f["name"]: {**f, "module": "m", "file": "k.c"} for f in cscan.scan(text)["functions"]}
         ix.console_taint()
         self.assertEqual(ix.console_vars["m"], {"gKeyEx", "gKeyEx2"})
+
+    def test_console_interface_forwarded_through_a_field_and_out_parameter(self):
+        # Round-12 A3: hop 1 opens TextInEx on the console handle into a field, hop 2 hands that field out
+        # through an OUT parameter into a global; a third function calls through the global.
+        text = ("EFI_KEY_EX *mKeyEx;\n"
+                "VOID Open (DEV *Dev)\n{\n"
+                "  gBS->HandleProtocol (gST->ConsoleInHandle, &gEfiSimpleTextInputExProtocolGuid, (VOID **) &Dev->TextInEx);\n}\n"
+                "VOID Assign (DEV *Dev, OUT VOID **Out)\n{\n  *Out = (VOID *) Dev->TextInEx;\n}\n"
+                "VOID Init (DEV *Dev)\n{\n  Assign (Dev, (VOID **) &mKeyEx);\n}\n"
+                "VOID Other (DEV *Dev, EFI_KEY_EX *Kb)\n{\n  Dev->KeyIn = Kb;\n}\n")
+        ix = Indexer.__new__(Indexer)
+        ix.stats = defaultdict(int)
+        ix.raw_lines = {"k.c": text.splitlines()}
+        ix.fn_info = {f["name"]: {**f, "module": "m", "file": "k.c"} for f in cscan.scan(text)["functions"]}
+        ix.console_taint()
+        self.assertEqual(ix.console_vars["m"], {"mKeyEx"})
+        self.assertIn("TextInEx", ix.console_fields())
+        self.assertNotIn("KeyIn", ix.console_fields())
+        ix.console_setters = {"con": 3}
+        self.assertTrue(ix.console_receiver("Init", "m", ["Private", "TextInEx"], ["m"]))
 
     def test_cpp_member_call_never_reaches_a_free_function(self):
         ix = self.make()
@@ -1288,8 +1368,14 @@ class MacroAndCallbackTests(unittest.TestCase):
             self.assertTrue((folder / "flow.db").exists())
             self.assertEqual(result["removed"], [])
             (folder / "flow.db.tmp").write_text("newer")
+            first = result["finished"]
             result = indexer_mod.finish(platforms.db_path(data, "P"))
             self.assertEqual(platforms.db_path(data, "P").read_text(), "newer")
+            # Round-12 B: the previous index stays for before/after comparisons; the legacy flow.db goes.
+            self.assertEqual(sorted(p.name for p in folder.glob("flow*.db")), sorted([first, result["finished"]]))
+            self.assertEqual(result["kept"], [first])
+            (folder / "flow.db.tmp").write_text("newest")
+            result = indexer_mod.finish(platforms.db_path(data, "P"), keep=1)
             self.assertEqual(sorted(p.name for p in folder.glob("flow*.db")), [result["finished"]])
             with self.assertRaises(ToolError):
                 indexer_mod.finish(platforms.db_path(data, "P"))
@@ -1625,10 +1711,46 @@ class WebTests(Base):
         self.assertEqual(r["stopped"]["lastMapped"]["function"], "InitializeCpu")
         self.assertEqual(r["stopped"]["lastLoaded"]["loads"], "CpuDxe")
         self.assertEqual((r["asserts"][0]["function"], r["asserts"][0]["expr"]), ("UseMemoryManager", "Manager != NULL"))
-        self.assertEqual([p["n"] for p in r["problems"]], [304, 305])
+        self.assertEqual([p["n"] for p in r["problems"]], [304])   # the ASSERT is listed under asserts only
         self.assertEqual([t["n"] for t in r["tail"]], [305, 306, 307])
         self.assertEqual(self.flow.analyze_log(text=log, around=302, window=1)["around"][1]["function"],
                          "PlatEndOfPeiCallback")
+
+    def test_analyze_log_splits_boots(self):
+        # Round-12 C: a PEIM after DXE drivers starts a new boot; a terminal reconnect header does not.
+        def boot(cold, drivers, broken):
+            out = ["Loading PEIM at 0x00FF000000 EntryPoint=0x00FF001000 PlatPei.efi", "| BIOS version [X1] |"]
+            out += ["Cold boot"] if cold else []
+            out += ["training %d" % k for k in range(50)]
+            for d in drivers:
+                out.append(f"Loading driver at 0x7E000000 EntryPoint=0x7E001000 {d}.efi")
+            if broken:
+                out.append("ASSERT [NetDxe] d:\\work\\Pool.c(728): Head->Signature == 0x%x" .replace("%x", "1234"))
+            out.append("Press S to save the capture")
+            return out
+        lines = (["=~=~=~=~=~=~= Terminal log 2026.12.02 =~=~=~=~=~=~="] + boot(True, ["CpuDxe", "TimerDxe"], False)
+                 + boot(False, ["CpuDxe", "TimerDxe", "NetDxe"], True) + ["=~=~=~=~=~=~= Terminal log =~=~=~=~=~=~="]
+                 + boot(False, ["CpuDxe", "TimerDxe", "NetDxe"], True))
+        r = self.flow.analyze_log(text="\r\n".join(lines), marker=r"BIOS version \[", ignore=r"^Press \w to")
+        b = r["boots"]
+        self.assertEqual(b["count"], 3)
+        self.assertEqual([x["type"] for x in b["boots"]], ["cold", "warm", "warm"])
+        self.assertEqual([x["drivers"] for x in b["boots"]], [2, 3, 3])
+        self.assertEqual([len(x["markers"]) for x in b["boots"]], [1, 1, 1])
+        self.assertEqual(b["boots"][0]["missingVsLongest"], {"count": 1, "first": ["NetDxe"]})
+        self.assertEqual(len(b["sessions"]), 2)
+        self.assertEqual((len(b["recurringAsserts"]), b["recurringAsserts"][0]["inBoots"]), (1, "2/3"))
+        self.assertEqual([a["boot"] for a in r["asserts"]], [2, 3])
+        self.assertFalse(any("Press" in p["text"] or "=~=" in p["text"] for p in r["problems"]))
+        r = self.flow.analyze_log(text="\n".join(lines), boot=2)
+        self.assertEqual(r["bootDetail"]["driverOrder"], ["CpuDxe", "TimerDxe", "NetDxe"])
+        with self.assertRaises(ToolError):
+            self.flow.analyze_log(text="\n".join(lines), boot=9)
+
+    def test_log_line_numbers_follow_an_editor(self):
+        # Round-12 D1: a lone CR ends a line in an editor; numbering must agree so a jump lands right.
+        r = self.flow.analyze_log(text="one\rtwo\r\nthree\nASSERT [X] a.c(1): bad\n", tail=1)
+        self.assertEqual((r["total"], r["asserts"][0]["n"]), (4, 4))
 
     def test_children_pages_cross_relationship_groups_without_skipping(self):
         node = self.flow.lookup("gEfiCpuArchProtocolGuid")["id"]

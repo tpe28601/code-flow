@@ -233,9 +233,11 @@ def guid_kind(name, decinfo):
     return "guid"
 
 
-def finish(out, wait=30.0):
+def finish(out, wait=30.0, keep=2):
     """Publish a finished `flow.db.tmp`: rename it to a new `flow-<stamp>.db`, point `current.txt` at it,
-    then remove older databases that nobody holds open any more. Nothing here replaces an open file."""
+    then remove older databases that nobody holds open any more, keeping the newest `keep` (the new one
+    included) so the previous index stays around for before/after comparisons. Nothing here replaces an
+    open file."""
     folder = Path(out).parent
     tmp = folder / "flow.db.tmp"
     if not tmp.is_file():
@@ -250,14 +252,17 @@ def finish(out, wait=30.0):
         raise ToolError("DB_LOCKED", "索引已建好，但 current.txt 被占用，換不上去。稍後再執行 index --finish。",
                         1, db=str(new)) from exc
     removed = []
+    keep = max(1, int(keep or 1))
+    older = sorted((p for p in folder.glob("flow-*.db") if p != new), key=lambda p: p.name, reverse=True)
+    kept = older[:keep - 1]
     for old in folder.glob("flow*.db"):
-        if old != new:
+        if old != new and old not in kept:
             try:
                 old.unlink()
                 removed.append(old.name)
             except OSError:
                 pass  # still open somewhere (Windows); the next run tries again
-    return {"finished": new.name, "removed": removed}
+    return {"finished": new.name, "removed": removed, "kept": [p.name for p in kept]}
 
 
 def load_rules(base, out):
@@ -313,6 +318,7 @@ CONSOLE_FIELDS = ("ConIn", "ConOut", "StdErr")
 CONSOLE_HANDLES = ("ConsoleInHandle", "ConsoleOutHandle", "StandardErrorHandle")
 CONSOLE_SET = re.compile(r"\b(?:gST|SystemTable|mST|gSystemTable)\s*->\s*(?:ConIn|ConOut|StdErr|ConsoleInHandle|"
                          r"ConsoleOutHandle|StandardErrorHandle)\s*=(?!=)")
+PLAIN_REF = re.compile(r"&?[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*")
 CONSOLE_FROM = re.compile(r"^(?:gST|SystemTable|mST|gSystemTable)\s*->\s*(ConIn|ConOut|StdErr)$")
 # Edges that make a function reachable from somewhere.
 REF_KINDS = {"calls", "calls_via_protocol", "fp_assign", "table_fn", "registers", "entry", "implemented_by", "notify",
@@ -324,7 +330,8 @@ HANDOFF_BODY = re.compile(r"(?:\breturn\s+|\*\s*\w+\s*=\s*|(?:->|\.)\s*(?:Ppi|In
 
 
 class Indexer:
-    def __init__(self, platform, out_path, progress=None, rules_path=None):
+    def __init__(self, platform, out_path, progress=None, rules_path=None, keep=None):
+        self.keep = keep
         self.p = platform
         self.repo = Path(platform["repo"])
         self.out = Path(out_path)
@@ -341,6 +348,8 @@ class Indexer:
         self.finder = sources.InfFinder(self.repo, platform.get("packagesPath") or [])
         self._macros = None
         self._project_macros = None
+        self._map_symbols = None
+        self._rename_undecided = set()
         self._project_seen = set()
         self._headers, self._include_hits, self._missing_headers = {}, {}, Counter()
         self.families = toolchain_families(platform)
@@ -413,6 +422,10 @@ class Indexer:
             self.stage_modules()
             self.check_size("modules")
             self.stage_symbols()
+            if self._rename_undecided:
+                names = sorted(self._rename_undecided)
+                self.warnings.append(f"#define 改名的函式 {len(names)} 個在目前條件下判斷不出用哪個名稱（沒有連結 map 可對照），"
+                                     "保留原寫法：" + "、".join(names[:15]) + ("…" if len(names) > 15 else ""))
             self.check_size("symbols")
             self.stage_calls()
             self.check_size("calls")
@@ -437,7 +450,7 @@ class Indexer:
             self.conn.close()
             self.tmp.unlink(missing_ok=True)
             raise
-        finish(self.out)
+        finish(self.out, keep=self.keep if self.keep else (self.p.get("limits") or {}).get("keep_dbs", 2))
         return meta
 
     def git_head(self):
@@ -1233,8 +1246,23 @@ class Indexer:
             for k, v in fields.items():
                 self.class_fields[cls].setdefault(k, v)
         self.add_tables(result, file, rec)
-        renames = result.get("renames") or {}
+        renames = dict(result.get("renames") or {})
+        cands = result.get("renameCandidates") or {}
         for fn in result["functions"]:
+            name = fn["name"]
+            if name in cands:
+                syms = self.map_symbols()
+                if syms:
+                    # The build's linker maps say which name the code was linked under (#79, Round-12 A1).
+                    linked = [v for v in cands[name] if v in syms]
+                    if name in renames and renames[name] not in syms and name in syms:
+                        del renames[name]
+                        self.stats["functions.macro_rename_rejected_by_map"] += 1
+                    elif name not in renames and name not in syms and len(linked) == 1:
+                        renames[name] = linked[0]
+                        self.stats["functions.macro_renamed_by_map"] += 1
+                elif name not in renames:
+                    self._rename_undecided.add(name)
             if fn["name"] in renames:
                 # `#define proc_c proc` then `int proc_c (...)`: the linked symbol is `proc` (#79).
                 fn = {**fn, "name": renames[fn["name"]], "writtenAs": fn["name"]}
@@ -1517,6 +1545,40 @@ class Indexer:
                 if getattr(self, "conn", None):
                     self.conn.execute("DELETE FROM strings WHERE node=? AND line>?", (fid, cut))
             self.stats["calls.const_guard_pruned"] += 1
+
+    MAP_SYMBOL = re.compile(r"^\s*(?:[0-9A-Fa-f]{4}:[0-9A-Fa-f]{8}|0x[0-9A-Fa-f]+|[0-9A-Fa-f]{8,16})\s+([A-Za-z_][\w@?$]*)", re.M)
+
+    def map_symbols(self):
+        """Every symbol name in the build's linker / FV `.map` files (read once, on first need)."""
+        if self._map_symbols is None:
+            names, total = set(), 0
+            build = Path(self.p["buildDir"]) if self.p.get("buildDir") else None
+            files = []
+            if build and build.is_dir():
+                try:
+                    files = [f for f in build.rglob("*.map") if f.is_file()]
+                except OSError:
+                    files = []
+            seen = set()
+            for f in files:
+                try:
+                    size = f.stat().st_size
+                    if size > 64 << 20 or total > 2 << 30 or (f.name.lower(), size) in seen:
+                        continue   # the same map is often copied to both DEBUG/ and OUTPUT/
+                    seen.add((f.name.lower(), size))
+                    total += size
+                    text = f.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for m in self.MAP_SYMBOL.finditer(text):
+                    sym = m[1].split("@", 1)[0]
+                    names.add(sym)
+                    if sym.startswith("_"):
+                        names.add(sym[1:])   # IA32 MSVC decorates C names with a leading underscore
+            self._map_symbols = names
+            self.stats["maps.files"] = len(files)
+            self.stats["maps.symbols"] = len(names)
+        return self._map_symbols
 
     def table_refs(self, fid, fn, module, file):
         """`uses_table`: a function that names a data table (`&mPpiList`, `mCmds[i]`, `Loop (mTable)`)."""
@@ -2263,6 +2325,8 @@ class Indexer:
         pass there is tainted too. Read straight from the source, so a call the rule table missed still counts."""
         if not hasattr(self, "console_vars"):
             self.console_vars = defaultdict(set)
+        self.console_field_sets = defaultdict(int)   # field -> times it was set from a console interface
+        self.other_field_sets = {}                    # field -> times it was set from something else
         handles = "|".join(CONSOLE_HANDLES)
         outs = defaultdict(set)    # function name -> parameter indexes that receive a console interface
         for fid, fn in self.fn_info.items():
@@ -2284,7 +2348,11 @@ class Indexer:
                     continue
                 out = re.sub(r"^\(\s*[^()]*\)\s*", "", args[2].strip())
                 name = (IDENT_RE.findall(out) or [""])[-1]
-                if not name or "->" in out or "." in out:
+                if name and ("->" in out or "." in out):
+                    # `(VOID **) &Private->TextInEx`: that field holds the console interface.
+                    self.console_field_sets[name] += 1
+                    continue
+                if not name:
                     continue
                 params = fn.get("params") or []
                 if not out.startswith("&") and name in params:
@@ -2293,15 +2361,94 @@ class Indexer:
                     # A global: the tie holds in every function (a local is handled where the rule sees it).
                     self.console_vars[fn["module"]].add(name)
                     self.stats["members.console_taint"] += 1
-        if outs:
+        for _ in range(4):
+            # Forwarding (#65, Round-12 A3): `*Out = Private->TextInEx;`, `mTextIn = (VOID *) gST->ConIn;`,
+            # `Dev->TextIn = mTextInEx;` carry the console interface on; repeat until nothing new.
+            if not self.console_out_params(outs) | self.console_forward(outs):
+                break
+
+    def console_out_params(self, outs):
+        """Callers of a function whose `OUT` parameter receives a console interface: what they pass there."""
+        changed = False
+        for fid, fn in self.fn_info.items():
+            for call in fn.get("calls") or ():
+                for index in outs.get(call["name"], ()):
+                    if index >= len(call.get("args") or ()):
+                        continue
+                    arg = call["args"][index]
+                    name = (IDENT_RE.findall(arg) or [""])[-1]
+                    if not name:
+                        continue
+                    if "->" in arg or "." in arg:
+                        if not self.console_field_sets[name]:
+                            changed = True
+                        self.console_field_sets[name] += 1
+                    elif name not in (fn.get("vars") or {}) and name not in (fn.get("params") or ()) \
+                            and name not in self.console_vars[fn["module"]]:
+                        self.console_vars[fn["module"]].add(name)
+                        self.stats["members.console_taint_param"] += 1
+                        changed = True
+        return changed
+
+    def console_fields(self):
+        """Fields only ever set from a console interface."""
+        return {f for f, n in self.console_field_sets.items() if n and not self.other_field_sets.get(f)}
+
+    def console_forward(self, outs):
+        changed = False
+        assign = re.compile(r"(?<![=!<>+\-*/&|^%])([*]?\s*[A-Za-z_][\w]*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*([^;]+);")
+        fields = self.console_fields()
+        if not hasattr(self, "_assign_stmts"):
+            # Each function's `lhs = rhs;` statements, read once for every pass.
+            self._assign_stmts = []
             for fid, fn in self.fn_info.items():
-                for call in fn.get("calls") or ():
-                    for index in outs.get(call["name"], ()):
-                        if index < len(call.get("args") or ()):
-                            name = (IDENT_RE.findall(call["args"][index]) or [""])[-1]
-                            if name and name not in (fn.get("vars") or {}) and name not in (fn.get("params") or ()):
-                                self.console_vars[fn["module"]].add(name)
-                                self.stats["members.console_taint_param"] += 1
+                lines = self.raw_lines.get(fn.get("file"), [])
+                if not fn.get("line") or not lines:
+                    continue
+                body = "\n".join(lines[fn["line"] - 1:fn.get("end") or fn["line"]])
+                body = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", " ", body, flags=re.S))
+                # Only a plain name or field on the right (`(VOID *) Dev->TextInEx`) can carry the interface.
+                stmts = [(m[1].replace(" ", ""), m[2]) for m in assign.finditer(body)
+                         if PLAIN_REF.fullmatch(re.sub(r"^\(\s*[^()]*\)\s*", "", m[2].strip()).replace(" ", ""))]
+                if stmts:
+                    self._assign_stmts.append((fn, stmts))
+        for fn, stmts in self._assign_stmts:
+            module = fn["module"]
+            params = fn.get("params") or []
+            local = set()
+            known = self.console_vars.get(module, set())
+
+            def console(expr):
+                e = re.sub(r"^\(\s*[^()]*\)\s*", "", expr.strip()).replace(" ", "").lstrip("&")
+                if CONSOLE_FROM.match(e) or e in known or e in local:
+                    return True
+                parts = re.split(r"->|\.", e)
+                return len(parts) > 1 and parts[-1] in fields
+            for lhs, rhs in stmts:
+                if lhs.startswith("*") and lhs[1:] in params:
+                    if console(rhs) and params.index(lhs[1:]) not in outs[fn["name"]]:
+                        outs[fn["name"]].add(params.index(lhs[1:]))
+                        changed = True
+                    continue
+                if "->" in lhs or "." in lhs:
+                    field = re.split(r"->|\.", lhs)[-1]
+                    if console(rhs):
+                        if not self.console_field_sets[field]:
+                            changed = True
+                            fields.add(field)
+                        self.console_field_sets[field] += 1
+                    elif not re.fullmatch(r"\s*NULL\s*", rhs):
+                        self.other_field_sets[field] = self.other_field_sets.get(field, 0) + 1
+                    continue
+                if not console(rhs):
+                    continue
+                if lhs in (fn.get("vars") or {}) or lhs in params:
+                    local.add(lhs)
+                elif lhs not in known:
+                    self.console_vars[module].add(lhs)
+                    self.stats["members.console_taint"] += 1
+                    changed = True
+        return changed
 
     def stage_members(self):
         self.progress("protocol", "解析 Protocol／PPI 成員呼叫")
@@ -2489,15 +2636,32 @@ class Indexer:
             for table in ("varAliases", "varCopies", "varAssigns"):
                 src = (ctx.get(table) or {}).get(var)
                 if src:
-                    wanted.update(IDENT_RE.findall(src)[:1])
+                    wanted.update(IDENT_RE.findall(CAST_PREFIX.sub("", src))[:1])
             linked = self.co_linked(ctx["module"])
-            for call in ctx.get("calls") or ():
+            places = [(cfid, call) for call in ctx.get("calls") or ()]
+            local = set(ctx.get("vars") or {}) | set(ctx.get("params") or ())
+            for name in wanted - local:
+                # A file-level object (`mAccess`) filled by a builder somewhere else in the same code
+                # (an init function or constructor): `BuildSidebandAccess (..., &mAccess);`.
+                places.extend(p for p in self.calls_with_arg(name) if self.fn_info[p[0]]["module"] in linked)
+            for pfid, call in places:
                 if call["name"] == fn["name"] or not any(set(IDENT_RE.findall(a)) & wanted for a in call["args"]):
                     continue
                 for bfid in self._fids_by_name.get(call["name"], ()):
                     if self.fn_info[bfid]["module"] in linked:
                         found |= self._assigns_by_fn.get((bfid, member), set())
         return found
+
+    def calls_with_arg(self, name):
+        """[(fn id, call)] whose arguments mention `name` (built once, on first use)."""
+        if not hasattr(self, "_calls_by_arg"):
+            self._calls_by_arg = defaultdict(list)
+            for cfid, cfn in self.fn_info.items():
+                for call in cfn.get("calls") or ():
+                    for ident in {i for a in call["args"] for i in IDENT_RE.findall(a)}:
+                        if ident[:1].islower() or ident.startswith(("m", "g", "s")):
+                            self._calls_by_arg[ident].append((cfid, call))
+        return self._calls_by_arg.get(name, ())
 
     def co_linked(self, module):
         """The module, its libraries, and for a library: every driver linking it and their libraries."""
@@ -2582,9 +2746,13 @@ class Indexer:
                 continue
             start = close + 1 + brace.end() - 1
             end = cscan.match_brace(text, start)
-            if start < call_at and (end <= start or end > call_at):
-                inner = text[m.end():close]
-        if inner is not None and "CompareGuid" in inner:
+            cond = text[m.end():close]
+            if start < call_at and (end <= start or end > call_at) and "CompareGuid" in cond \
+                    and re.search(rf"\b{root}\s*(?:->|\.)", cond):
+                # The innermost enclosing `if` that tests this object's GUID: an inner `if (SubType == SD)`
+                # inside `else if (CompareGuid (SdMmc))` does not reopen every other branch (Round-12 A2).
+                inner = cond
+        if inner is not None:
             text = inner
         guard = re.compile(rf"CompareGuid\s*\(\s*\(?\s*&?\s*\(?\s*{root}\s*(?:->|\.)\s*(\w+)\s*\)?\s*,\s*(?:\([^()]*\)\s*)?&?\s*(\w+)"
                            rf"|CompareGuid\s*\(\s*(?:\([^()]*\)\s*)?&?\s*(\w+)\s*,\s*\(?\s*&?\s*\(?\s*{root}\s*(?:->|\.)\s*(\w+)")
@@ -2643,7 +2811,12 @@ class Indexer:
         copy = ((fn.get("varCopies") or {}).get(chain[0]) or "").replace(" ", "")
         if CONSOLE_FROM.match(copy):
             return True
-        return any(chain[0] in self.console_vars.get(m, ()) for m in scope)
+        if any(chain[0] in self.console_vars.get(m, ()) for m in scope):
+            return True
+        if len(chain) >= 2 and chain[-1] in self.console_fields():
+            self.stats["members.console_field"] += 1
+            return True
+        return False
 
     def class_chain(self, cls):
         """The class and all its bases, nearest first."""

@@ -532,6 +532,13 @@ def scan(text, known=None):
     if restored:
         result["pruneRestored"] = True
     result["renames"] = live_renames(text, base, known)
+    # Every `#define name_c name` of the file, live or not: the linker map can still decide (#79).
+    cands = defaultdict(set)
+    if "#" in text:
+        for m in RENAME.finditer(text):
+            if m[1] != m[2] and not m[1].isupper() and m[2] not in KEYWORDS:
+                cands[m[1]].add(m[2])
+    result["renameCandidates"] = {k: sorted(v) for k, v in cands.items()}
     result["fileVars"] = {}
     result["externs"] = []   # `extern TYPE mX;`: a declaration of someone else's variable, not a definition
     result["classes"] = {}
