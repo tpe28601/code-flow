@@ -48,7 +48,8 @@ body.cf { margin: 0; height: 100vh; display: flex; flex-direction: column; backg
 .cf-side-resizer:hover::before, .cf-side-resizer:focus-visible::before, .cf-side-resizer.cf-resizing::before { background: var(--tb-accent); }
 .cf-side-resizer:focus-visible { outline: 2px solid var(--tb-accent); outline-offset: -2px; }
 .cf-workspace { --cf-detail-w: min(365px, 100%); }
-.cf-detail { position: absolute; z-index: 3; inset: 0 0 0 auto; width: var(--cf-detail-w); border-left: 1px solid var(--tb-border); }
+.cf-detail { position: absolute; z-index: 3; inset: 0 0 0 auto; width: var(--cf-detail-w); border-left: 1px solid var(--tb-border); overflow: visible; padding: 0; display: flex; flex-direction: column; }
+.cf-detail-scroll { flex: 1; min-height: 0; overflow: auto; padding: var(--tb-space-3); }
 /* 細節面板和畫布並排：畫布讓出右側，不被蓋住 */
 .cf-workspace.cf-detail-open .cf-graph { right: var(--cf-detail-w); }
 .cf-detail-header { display: flex; align-items: start; justify-content: space-between; gap: var(--tb-space-2); }
@@ -159,10 +160,49 @@ body.cf { margin: 0; height: 100vh; display: flex; flex-direction: column; backg
 .cf-form h3 { margin: 0 0 var(--tb-space-2); }
 .cf-error { color: var(--tb-danger); min-height: 1em; margin: 0; font-size: var(--tb-fs-sm); }
 
-/* 左右面板收合、全視窗 */
-body.cf-no-left .cf-side, body.cf-no-left .cf-side-resizer, body.cf-max .cf-side,
-body.cf-max .cf-side-resizer, body.cf-max .cf-top { display: none; }
-body.cf-no-left .cf-body, body.cf-max .cf-body { grid-template-columns: minmax(0, 1fr); }
+/* 左右面板收合 */
+.cf-dock-left { display: contents; }
+body.cf-no-left .cf-side, body.cf-no-left .cf-side-resizer, body.cf-chromeless .cf-top { display: none; }
+body.cf-no-left .cf-body { grid-template-columns: minmax(0, 1fr); }
+
+/* 全視窗／全螢幕：四邊面板沒固定時收到邊緣，滑鼠靠過去才展開（全螢幕預設收起，全視窗預設固定） */
+.cf-pin { display: none; }
+body.cf-chromeless .cf-pin { display: inline-flex; flex: none; }
+.cf-dock-label { display: flex; align-items: center; justify-content: space-between; gap: var(--tb-space-2); }
+.cf-detail-btns { display: inline-flex; gap: 4px; flex: none; }
+.cf-toolbar, .cf-dock-left, .cf-detail, .cf-log { transition: transform .16s ease-out, box-shadow .16s; }
+body.cf-auto-top .cf-toolbar { position: absolute; z-index: 16; top: 0; left: 0; right: 0; transform: translateY(calc(-100% + 6px)); }
+body.cf-auto-left .cf-body { grid-template-columns: minmax(0, 1fr); }
+body.cf-auto-left .cf-dock-left { display: grid; grid-template-columns: clamp(220px, var(--cf-side-width, clamp(245px, 24vw, 308px)), min(520px, 42vw)) 8px;
+  position: fixed; z-index: 18; top: 0; bottom: 0; left: 0; transform: translateX(calc(-100% + 6px)); }
+body.cf-auto-left .cf-dock-left > .cf-side { display: flex; }
+body.cf-auto-left .cf-dock-left > .cf-side-resizer { display: block; }
+body.cf-auto-right .cf-detail { z-index: 15; transform: translateX(calc(100% - 6px)); }
+body.cf-auto-right .cf-workspace.cf-detail-open .cf-graph { right: 0; }
+body.cf-auto-right .cf-workspace.cf-detail-open .cf-legend-pop { right: 12px; }
+body.cf-auto-bottom .cf-log { position: absolute; z-index: 14; left: 0; right: 0; bottom: 0; transform: translateY(calc(100% - 6px)); }
+body.cf-auto-top .cf-toolbar.cf-peek, body.cf-auto-left .cf-dock-left.cf-peek,
+body.cf-auto-right .cf-detail.cf-peek, body.cf-auto-bottom .cf-log.cf-peek { transform: none; box-shadow: 0 6px 24px rgba(0, 0, 0, .28); }
+body.cf-auto-top .cf-toolbar:not(.cf-peek), body.cf-auto-left .cf-dock-left:not(.cf-peek) .cf-side,
+body.cf-auto-right .cf-detail:not(.cf-peek), body.cf-auto-bottom .cf-log:not(.cf-peek),
+body.cf-auto-left .cf-dock-left:not(.cf-peek) .cf-side-resizer { background: color-mix(in srgb, var(--tb-accent) 35%, var(--tb-surface)); }
+body.cf-auto-top .cf-toolbar:not(.cf-peek) > *, body.cf-auto-left .cf-dock-left:not(.cf-peek) .cf-side > *,
+body.cf-auto-right .cf-detail:not(.cf-peek) > *, body.cf-auto-bottom .cf-log:not(.cf-peek) > * { visibility: hidden; }
+/* 浮在畫布上的面板：Hub 玻璃主題的 surface 是半透明，墊一層實色底才看得清楚 */
+.cf-detail, .cf-viewport-tools, .cf-selection-bar, .cf-menu-popover, .cf-legend-pop .cf-legend-box, .cf-edge-hint,
+body.cf-auto-top .cf-toolbar.cf-peek, body.cf-auto-left .cf-dock-left.cf-peek .cf-side, body.cf-auto-left .cf-dock-left.cf-peek .cf-side-resizer,
+body.cf-auto-bottom .cf-log.cf-peek { background-color: var(--tb-bg); background-image: linear-gradient(var(--tb-surface), var(--tb-surface)); }
+.cf-edge-hint { position: absolute; z-index: 20; top: 16px; left: 50%; transform: translateX(-50%); padding: 6px 12px; border-radius: var(--tb-radius-sm, 6px);
+  border: 1px solid var(--tb-border); box-shadow: 0 4px 16px rgba(0, 0, 0, .2); pointer-events: none; }
+
+/* 細節面板、log 面板的拖拉調整大小 */
+.cf-detail-resizer, .cf-log-resizer { position: absolute; z-index: 2; touch-action: none; }
+.cf-detail-resizer { top: 0; bottom: 0; left: -3px; width: 7px; cursor: col-resize; }
+.cf-log-resizer { position: sticky; top: 0; height: 0; overflow: visible; }
+.cf-log-resizer::after { content: ''; position: absolute; left: 0; right: 0; top: 0; height: 6px; cursor: row-resize; }
+.cf-detail-resizer:hover, .cf-detail-resizer:focus-visible, .cf-detail-resizer.cf-resizing { background: var(--tb-accent); opacity: .6; outline: none; }
+.cf-log-resizer:hover::after, .cf-log-resizer:focus-visible::after, .cf-log-resizer.cf-resizing::after { background: var(--tb-accent); opacity: .6; }
+.cf-log-resizer:focus-visible { outline: none; }
 .cf-toolbar .tb-btn[aria-pressed="true"] { background: var(--tb-accent); border-color: var(--tb-accent); color: var(--tb-accent-fg); }
 .cf-toolbar .tb-seg { padding: 2px; }
 .cf-toolbar .tb-seg__btn { min-height: 24px; padding: 0 8px; }
@@ -222,9 +262,15 @@ body.cf-no-left .cf-body, body.cf-max .cf-body { grid-template-columns: minmax(0
 .cf-log-input { padding: var(--tb-space-2) var(--tb-space-3); display: grid; gap: var(--tb-space-2); }
 .cf-log-input textarea { width: 100%; font-family: var(--tb-mono); font-size: var(--tb-fs-xs); resize: vertical; }
 .cf-log-input-actions { display: flex; gap: var(--tb-space-2); }
-.cf-log-alt { padding: 3px var(--tb-space-3); border-bottom: 1px solid var(--tb-border); background: var(--tb-surface-2); }
-.cf-log-alt button { background: none; border: 0; padding: 0 4px; color: var(--tb-accent); cursor: pointer; font: inherit; }
-.cf-log-alt button .cf-sub { display: inline; color: var(--tb-muted); }
+.cf-log-alt { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; padding: 4px var(--tb-space-3); border-bottom: 1px solid var(--tb-border); background: var(--tb-surface-2); overflow: hidden; }
+.cf-log-alt.cf-open { flex-wrap: wrap; max-height: 9.5em; overflow: auto; }
+.cf-alt-label { flex: none; color: var(--tb-muted); white-space: nowrap; }
+.cf-alt-chip, .cf-alt-more { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: baseline; gap: 6px; max-width: 26em; padding: 1px 8px; border: 1px solid var(--tb-border); border-radius: 999px; background: var(--tb-surface); color: var(--tb-accent); cursor: pointer; font: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cf-alt-chip:hover, .cf-alt-more:hover { border-color: var(--tb-accent); }
+.cf-alt-chip .cf-sub { color: var(--tb-muted); font-size: .9em; overflow: hidden; text-overflow: ellipsis; }
+.cf-alt-more { flex: none; color: var(--tb-text); }
+.cf-log-alt:not(.cf-open) .cf-alt-chip { min-width: 4em; }
+.cf-alt-chip[hidden] { display: none; }
 .cf-log-empty { padding: var(--tb-space-3); font-size: var(--tb-fs-sm); }
 .cf-log-nomatch { text-align: center; color: var(--tb-muted); }
 .cf-log-nomatch button { margin-inline-start: var(--tb-space-2); }
@@ -243,9 +289,9 @@ body.cf-no-left .cf-body, body.cf-max .cf-body { grid-template-columns: minmax(0
 .cf-log-string .cf-log-mark { color: var(--cf-function); }
 .cf-log-assert { color: var(--cf-smi, #c22); font-weight: 600; }
 .cf-log-guess .cf-log-mark { opacity: .55; }
-body.cf-max .cf-log { --cf-log-h: 30vh; }
 @media (max-width: 700px) {
   .cf-log { height: auto; }
+  .cf-log-resizer, .cf-detail-resizer { display: none; }
   .cf-log-view { flex: none; height: clamp(10rem, 34vh, 22rem); }
   .cf-log-find { flex-wrap: wrap; }
   .cf-log-head > select { max-width: 100%; }

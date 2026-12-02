@@ -82,22 +82,43 @@
 
   function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 
+  // The canvas needs opaque colors: Hub's glass styles make --tb-surface translucent (white at 7 % in dark), which
+  // the canvas would draw as an almost invisible node or label. Resolve a variable through the browser and lay a
+  // translucent result over the page background.
+  var colorProbe = null;
+  function rgbaOf(value) {
+    if (!colorProbe) { colorProbe = document.createElement('span'); colorProbe.hidden = true; document.body.appendChild(colorProbe); }
+    colorProbe.style.color = '';
+    colorProbe.style.color = value;
+    var m = getComputedStyle(colorProbe).color.match(/[\d.]+/g) || [0, 0, 0];
+    return [+m[0], +m[1], +m[2], m.length > 3 ? +m[3] : 1];
+  }
+  function solidVar(name, under) {
+    var raw = cssVar(name);
+    if (!raw) { return raw; }
+    var c = rgbaOf(raw);
+    if (c[3] >= 0.999) { return raw; }
+    var b = rgbaOf(under || solidVar('--tb-bg', '#808080'));
+    var mix = function (i) { return Math.round(c[i] * c[3] + b[i] * (1 - c[3])); };
+    return 'rgb(' + mix(0) + ', ' + mix(1) + ', ' + mix(2) + ')';
+  }
+
   function graphStyle() {
     var kinds = ['phase', 'module', 'library', 'function', 'protocol', 'ppi', 'guid', 'event', 'smi', 'pcd', 'table', 'fv', 'more'];
-    var text = cssVar('--tb-text'), surface = cssVar('--tb-surface'), muted = cssVar('--tb-muted');
+    var text = solidVar('--tb-text'), surface = solidVar('--tb-surface'), muted = solidVar('--tb-muted');
     var style = [
       { selector: 'node', style: {
         'label': 'data(label)', 'font-size': 11, 'color': text, 'text-valign': 'center', 'text-halign': 'center',
         'text-wrap': 'wrap', 'text-max-width': 150, 'shape': 'round-rectangle', 'width': 'label', 'height': 'label',
         'padding': 8, 'background-color': surface, 'border-width': 2, 'border-color': muted,
         'font-family': cssVar('--tb-font') || 'sans-serif' } },
-      { selector: 'node[?expanded]', style: { 'border-width': 3, 'background-color': cssVar('--tb-surface-2') } },
+      { selector: 'node[?expanded]', style: { 'border-width': 3, 'background-color': solidVar('--tb-surface-2') } },
       { selector: 'node:selected', style: { 'outline-color': text, 'outline-width': 2, 'outline-offset': 3 } },
       { selector: 'node[?pinned]', style: { 'border-style': 'double', 'border-width': 5 } },
       { selector: 'edge', style: {
         'width': 1.6, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle', 'arrow-scale': 0.9,
         'line-color': muted, 'target-arrow-color': muted, 'label': 'data(label)', 'font-size': 9,
-        'color': muted, 'text-background-color': cssVar('--tb-bg'), 'text-background-opacity': 0.85,
+        'color': muted, 'text-background-color': solidVar('--tb-bg'), 'text-background-opacity': 0.85,
         'text-background-padding': 2, 'text-rotation': 'autorotate', 'min-zoomed-font-size': 5.5 } },
       { selector: 'edge[confidence = "rule"]', style: { 'line-style': 'dashed' } },
       { selector: 'edge[confidence = "guess"]', style: { 'line-style': 'dotted', 'opacity': 0.55 } },
@@ -116,7 +137,7 @@
     style.push({ selector: 'node[kind = "more"]', style: { 'border-style': 'dashed', 'color': muted } });
     var mark = cssVar('--cf-mark');
     style.push({ selector: 'node[kind = "mark"]', style: { 'border-style': 'dashed', 'border-width': 2, 'font-size': 12,
-      'background-color': cssVar('--tb-bg'), 'border-color': mark } });
+      'background-color': solidVar('--tb-bg'), 'border-color': mark } });
     style.push({ selector: 'node.cf-start', style: { 'border-width': 4, 'border-color': mark } });
     style.push({ selector: 'node.cf-first, node.cf-last', style: { 'border-width': 4, 'border-color': mark } });
     style.push({ selector: 'edge[kind = "next"]', style: { 'width': 2.2 } });
@@ -133,7 +154,7 @@
       // 散開: filled circles with the name underneath, straight-ish lines, like a property-graph browser.
       style.push({ selector: 'node', style: { 'shape': 'ellipse', 'width': 34, 'height': 34, 'padding': 0,
         'text-valign': 'bottom', 'text-margin-y': 5, 'text-max-width': 130, 'font-size': 10, 'border-width': 2,
-        'border-color': surface, 'text-background-color': cssVar('--tb-bg'), 'text-background-opacity': 0.75,
+        'border-color': surface, 'text-background-color': solidVar('--tb-bg'), 'text-background-opacity': 0.75,
         'text-background-padding': 1 } });
       kinds.concat(['mark']).forEach(function (k) {
         var c = cssVar('--cf-' + k);
@@ -816,8 +837,10 @@
     if (wanted != null) { detailWanted = wanted; }
     var available = !!(detailNode || detailEdge);
     if (open && available && wanted == null) { detailWanted = true; }
+    var was = $('detail').hidden;
     $('detail').hidden = !open || !available;
     document.querySelector('.cf-workspace').classList.toggle('cf-detail-open', !$('detail').hidden);
+    if (was && !$('detail').hidden) { peekDock('right', 2500); }
     $('btn-right').disabled = !available;
     $('btn-right').setAttribute('aria-expanded', String(!$('detail').hidden));
   }
@@ -1800,8 +1823,10 @@
   function logOpen() { return !$('log-panel').hidden; }
 
   function setLogOpen(open) {
+    var was = $('log-panel').hidden;
     $('log-panel').hidden = !open;
     $('btn-log').setAttribute('aria-pressed', String(open));
+    if (was && open) { peekDock('bottom', 2500); }
     if (open && !logState.lines.length) { showLogInput(true); }
     if (!open) { logToken++; clearLogMarks(); setLogPlay(false); }   // a route still on its way must not move the canvas
   }
@@ -2230,11 +2255,20 @@
       alt.textContent = logState.asserts.has(n) ? '第 ' + n + ' 行 ASSERT 尚未對到原始碼。' : shown ? '第 ' + n + ' 行對不到程式碼，畫布停在第 ' + shown.n + ' 行的位置。' : '第 ' + n + ' 行對不到程式碼。';
     } else if (logCandidates(item).length) {
       alt.hidden = false;
-      alt.innerHTML = (item.picked ? '已改看你選的函式，' : item.sure === false ? '這段文字不只一個地方會印，' : '') + '其他可能：' + item.candidates.map(function (c, i) {
+      // One compact row of chips: the first few, then 「＋N」 opens the rest (the choice is remembered).
+      var all = item.candidates, open = logState.altOpen, SHOW = 3;
+      var chips = all.map(function (c, i) {
         // Same-named functions live in different modules: show the module so the choices differ.
-        return '<button type="button" data-alt="' + i + '" title="' + esc(c.at || '') + '">' + esc(c.name || c.id) +
-          (c.module ? '<span class="cf-sub">（' + esc(c.module) + '）</span>' : '') + '</button>';
-      }).join('、') + (item.more ? '（還有 ' + item.more + ' 個）' : '');
+        return '<button type="button" class="cf-alt-chip" data-alt="' + i + '" title="' + esc((c.module ? c.module + '｜' : '') + (c.at || '')) +
+          '"' + (!open && i >= SHOW ? ' hidden' : '') + '>' + esc(c.name || c.id) +
+          (c.module ? '<span class="cf-sub">' + esc(c.module) + '</span>' : '') + '</button>';
+      }).join('');
+      var rest = all.length - SHOW;
+      alt.innerHTML = '<span class="cf-alt-label">' + (item.picked ? '已改看你選的 · 其他 ' : item.sure === false ? '不只一處會印 · 其他 ' : '其他可能 ') +
+        (all.length + (item.more || 0)) + ' 個</span>' + chips +
+        (rest > 0 ? '<button type="button" class="cf-alt-more" data-alt-more>' + (open ? '收起' : '＋' + rest) + '</button>' : '') +
+        (open && item.more ? '<span class="tb-muted">另有 ' + item.more + ' 個未列出</span>' : '');
+      alt.classList.toggle('cf-open', !!open);
     } else { alt.hidden = true; }
     if (!shown || (!item && logState.asserts.has(n))) { clearLogMarks(); clearInspector(); return; }
     showLogTarget(shown.node || { id: shown.id }, shown);
@@ -2469,6 +2503,7 @@
       if (row) { gotoLogLine(+row.dataset.n); $('log-view').focus(); }
     });
     $('log-alt').addEventListener('click', function (ev) {
+      if (ev.target.closest('[data-alt-more]')) { logState.altOpen = !logState.altOpen; gotoLogLine(logState.at); return; }
       var b = ev.target.closest('[data-alt]'), item = logState.map[logState.at];
       if (b && item && logCandidates(item)[+b.dataset.alt]) { pickLogCandidate(item, +b.dataset.alt); }
     });
@@ -2720,7 +2755,7 @@
   }
 
   function searchPanelOpen() {
-    return !document.body.classList.contains('cf-no-left') && !document.body.classList.contains('cf-max');
+    return !document.body.classList.contains('cf-no-left');
   }
 
   function updateSearchControls() {
@@ -2730,13 +2765,13 @@
 
   function setSearchOpen(open) {
     document.body.classList.toggle('cf-no-left', !open);
-    if (open && document.body.classList.contains('cf-max')) { setMax(false); }
+    if (open) { peekDock('left'); }
     updateSearchControls();
     pref('cf.cf-no-left', open ? '0' : '1');
   }
 
   function initSidebarResize() {
-    var divider = $('sidebar-resize'), panel = $('search-panel'), body = panel.parentElement;
+    var divider = $('sidebar-resize'), panel = $('search-panel'), body = document.querySelector('.cf-body');
     var min = Number(divider.getAttribute('aria-valuemin')), limit = Number(divider.getAttribute('aria-valuemax'));
     var drag = null;
     function width() { return Math.round(panel.getBoundingClientRect().width); }
@@ -2812,10 +2847,132 @@
 
   function setMax(on) {
     document.body.classList.toggle('cf-max', on);
-    if (on) { setInspectorOpen(false); }
     $('btn-max').setAttribute('aria-pressed', on ? 'true' : 'false');
     $('btn-max').querySelector('span').textContent = on ? '離開全視窗' : '全視窗';
-    updateSearchControls();
+    applyDocks(true);
+  }
+
+  // 全視窗／全螢幕時，上（工具列）、左（搜尋）、右（細節）、下（log）四邊面板可以「固定」或「收到邊緣」。
+  // 收起的面板只露出一條邊，滑鼠靠過去（或鍵盤焦點進去）才展開。全螢幕預設收起，全視窗預設固定。
+  var DOCKS = ['top', 'left', 'right', 'bottom'];
+  function viewMode() {
+    if (document.fullscreenElement) { return 'full'; }
+    return document.body.classList.contains('cf-max') ? 'max' : '';
+  }
+  function dockEl(side) { return document.querySelector('[data-dock="' + side + '"]'); }
+  function dockPinned(mode, side) {
+    var saved = pref('cf.pin.' + mode + '.' + side);
+    return saved == null ? mode === 'max' : saved === '1';
+  }
+  function autoDock(side) { return document.body.classList.contains('cf-auto-' + side); }
+  function applyDocks(changed) {
+    var mode = viewMode(), body = document.body;
+    body.classList.toggle('cf-chromeless', !!mode);
+    DOCKS.forEach(function (side) {
+      var pinned = !mode || dockPinned(mode, side);
+      body.classList.toggle('cf-auto-' + side, !pinned);
+      if (!pinned) { dockEl(side).classList.remove('cf-peek'); }
+      document.querySelectorAll('[data-pin="' + side + '"]').forEach(function (b) {
+        b.setAttribute('aria-pressed', String(pinned));
+        b.textContent = pinned ? '已固定' : '固定';
+        b.title = pinned ? '取消固定：滑鼠離開後收到畫面邊緣' : '固定在畫面上，不會自己收起來';
+      });
+    });
+    if (changed && mode && DOCKS.some(autoDock)) {
+      $('edge-hint').textContent = '面板已收到畫面邊緣，滑鼠移過去就會展開；按「固定」讓它不再自動收起。';
+      $('edge-hint').hidden = false;
+      clearTimeout(applyDocks.hintTimer);
+      applyDocks.hintTimer = setTimeout(function () { $('edge-hint').hidden = true; }, 3500);
+    } else if (!mode) { $('edge-hint').hidden = true; }
+  }
+  // Show a docked-away panel for a moment (e.g. the detail panel the user just asked for).
+  function peekDock(side, ms) {
+    if (!autoDock(side)) { return; }
+    var el = dockEl(side);
+    el.classList.add('cf-peek');
+    clearTimeout(el.cfHide);
+    if (ms) { el.cfHide = setTimeout(function () { hideDock(side); }, ms); }
+  }
+  function hideDock(side) {
+    var el = dockEl(side);
+    clearTimeout(el.cfHide);
+    if (!autoDock(side) || el.matches(':hover') || el.querySelector('details[open], .cf-resizing') ||
+      el.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) { return; }
+    el.classList.remove('cf-peek');
+  }
+  function initDocks() {
+    DOCKS.forEach(function (side) {
+      var el = dockEl(side);
+      el.addEventListener('pointerenter', function (ev) { if (ev.pointerType !== 'touch') { peekDock(side); } });
+      el.addEventListener('pointerleave', function () { clearTimeout(el.cfHide); el.cfHide = setTimeout(function () { hideDock(side); }, 350); });
+      el.addEventListener('focusin', function () { peekDock(side); });
+      el.addEventListener('focusout', function () {
+        setTimeout(function () { if (!el.contains(document.activeElement)) { hideDock(side); } }, 0);
+      });
+      el.addEventListener('toggle', function () { if (!el.querySelector('details[open]')) { hideDock(side); } }, true);
+    });
+    document.addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-pin]');
+      if (!b) { return; }
+      var mode = viewMode(), side = b.dataset.pin;
+      if (!mode) { return; }
+      pref('cf.pin.' + mode + '.' + side, dockPinned(mode, side) ? '0' : '1');
+      applyDocks(false);
+      if (autoDock(side)) { peekDock(side, 1200); }
+    });
+    // Touch screens have no hover: a tap on the visible edge opens the panel.
+    document.addEventListener('pointerdown', function (ev) {
+      DOCKS.forEach(function (side) {
+        var el = dockEl(side);
+        if (autoDock(side) && el.classList.contains('cf-peek') && !el.contains(ev.target)) { hideDock(side); }
+        else if (autoDock(side) && ev.pointerType === 'touch' && el.contains(ev.target)) { peekDock(side); }
+      });
+    }, true);
+  }
+
+  // Drag (or arrow keys on) a separator to resize a panel; the size is kept between visits.
+  function makeResizer(handle, o) {
+    var drag = null;
+    function clamp(v) { return Math.round(Math.min(o.max(), Math.max(o.min, v))); }
+    function set(v) { o.set(clamp(v)); handle.setAttribute('aria-valuenow', String(clamp(o.get()))); }
+    var saved = Number(pref(o.key));
+    if (Number.isFinite(saved) && saved > 0) { o.set(saved); }
+    handle.setAttribute('aria-valuemin', String(o.min));
+    handle.addEventListener('pointerdown', function (ev) {
+      if (ev.button !== 0 || drag) { return; }
+      ev.preventDefault();
+      drag = { id: ev.pointerId, at: o.axis === 'x' ? ev.clientX : ev.clientY, size: o.get() };
+      handle.setPointerCapture(ev.pointerId);
+      handle.classList.add('cf-resizing');
+    });
+    handle.addEventListener('pointermove', function (ev) {
+      if (drag && drag.id === ev.pointerId) { set(drag.size + o.sign * ((o.axis === 'x' ? ev.clientX : ev.clientY) - drag.at)); }
+    });
+    handle.addEventListener('lostpointercapture', function (ev) {
+      if (!drag || drag.id !== ev.pointerId) { return; }
+      drag = null;
+      handle.classList.remove('cf-resizing');
+      pref(o.key, String(o.get()));
+    });
+    handle.addEventListener('keydown', function (ev) {
+      var step = { ArrowLeft: -16, ArrowUp: -16, ArrowRight: 16, ArrowDown: 16 }[ev.key];
+      if (!step || (o.axis === 'x') !== /Left|Right/.test(ev.key)) { return; }
+      ev.preventDefault();
+      set(o.get() + o.sign * step);
+      pref(o.key, String(o.get()));
+    });
+  }
+
+  function initPanelResize() {
+    var workspace = document.querySelector('.cf-workspace'), main = document.querySelector('.cf-main');
+    makeResizer($('detail-resize'), { axis: 'x', sign: -1, min: 260, key: 'cf.detailWidth',
+      get: function () { return Math.round($('detail').getBoundingClientRect().width); },
+      max: function () { return Math.max(260, workspace.clientWidth * 0.7); },
+      set: function (v) { workspace.style.setProperty('--cf-detail-w', 'min(' + v + 'px, 100%)'); } });
+    makeResizer($('log-resize'), { axis: 'y', sign: -1, min: 150, key: 'cf.logHeight',
+      get: function () { return Math.round($('log-panel').getBoundingClientRect().height); },
+      max: function () { return Math.max(150, main.clientHeight - 120); },
+      set: function (v) { main.style.setProperty('--cf-log-h', v + 'px'); } });
   }
 
   function restorePrefs() {
@@ -2927,10 +3084,15 @@
       if (document.fullscreenElement) { document.exitFullscreen(); }
       else if (document.documentElement.requestFullscreen) { document.documentElement.requestFullscreen().catch(showError); }
     });
+    if (!document.fullscreenEnabled) {
+      $('btn-full').disabled = true;
+      $('btn-full').title = '這個畫面不允許全螢幕（嵌在 Hub 裡時要 Hub 開放）；可以先用全視窗';
+    }
     document.addEventListener('fullscreenchange', function () {
       var on = !!document.fullscreenElement;
       $('btn-full').setAttribute('aria-pressed', on ? 'true' : 'false');
       $('btn-full').querySelector('span').textContent = on ? '離開全螢幕' : '全螢幕';
+      applyDocks(true);
     });
     document.addEventListener('keydown', function (ev) {
       var typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName) || ev.target.isContentEditable;
@@ -2980,6 +3142,8 @@
     });
     restorePrefs();
     initSidebarResize();
+    initPanelResize();
+    initDocks();
     watchGraphSize();
     $('btn-fit').addEventListener('click', fitGraph);
     $('btn-relayout').addEventListener('click', function () { remember(); layout(); });
@@ -2991,7 +3155,7 @@
       });
     });
     $('btn-png').addEventListener('click', function () {
-      download('code-flow-' + state.platform + '.png', cy.png({ full: true, scale: 2, bg: cssVar('--tb-bg') }));
+      download('code-flow-' + state.platform + '.png', cy.png({ full: true, scale: 2, bg: solidVar('--tb-bg') }));
     });
     $('btn-json').addEventListener('click', exportJson);
     $('btn-import').addEventListener('click', function () { $('file-json').click(); });

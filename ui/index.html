@@ -32,9 +32,10 @@
   </header>
 
   <div class="cf-body">
+    <div class="cf-dock-left" data-dock="left">
     <aside class="cf-side" id="search-panel" aria-label="搜尋與篩選">
       <div class="tb-field">
-        <label for="q">搜尋索引</label>
+        <div class="cf-dock-label"><label for="q">搜尋索引</label><button class="tb-btn tb-btn--sm cf-pin" type="button" data-pin="left" aria-pressed="false">固定</button></div>
         <input id="q" class="tb-input" type="search" placeholder="函式、模組、Debug 字串…" autocomplete="off">
       </div>
       <ul id="results" class="cf-results" aria-live="polite"></ul>
@@ -58,9 +59,10 @@
     <div class="cf-side-resizer" id="sidebar-resize" role="separator" tabindex="0" aria-orientation="vertical"
       aria-controls="search-panel" aria-label="調整搜尋面板寬度" aria-valuemin="220" aria-valuemax="520" aria-valuenow="300"
       title="拖曳或用左右方向鍵調整寬度"></div>
+    </div>
 
     <main class="cf-main">
-      <div class="cf-toolbar">
+      <div class="cf-toolbar" data-dock="top">
         <div class="cf-tool-group" role="group" aria-label="導覽">
         <button id="btn-left" class="tb-btn tb-btn--sm" type="button" aria-controls="search-panel" aria-expanded="true"
           title="搜尋與篩選側欄">☰ 側欄</button>
@@ -118,6 +120,7 @@
           </div>
         </details>
         </div>
+        <button class="tb-btn tb-btn--sm cf-pin" type="button" data-pin="top" aria-pressed="false">固定</button>
       </div>
       <div class="cf-workspace">
         <div id="graph" class="cf-graph" tabindex="0" role="application" aria-label="流程圖" aria-describedby="graph-keys"></div>
@@ -141,10 +144,13 @@
           <div class="cf-legend-box"><div class="cf-legend" id="legend"></div>
             <p id="graph-keys" class="cf-keys tb-small tb-muted">方向鍵選取節點，Enter 展開，Backspace 收合，空白鍵開關細節，/ 搜尋，F 縮放至全圖，Ctrl+Z 復原，Ctrl+Shift+Z 或 Ctrl+Y 重做。</p></div>
         </details>
-        <aside class="cf-detail" id="detail" aria-label="節點或連線細節" hidden>
+        <aside class="cf-detail" id="detail" aria-label="節點或連線細節" data-dock="right" hidden>
+          <div class="cf-detail-resizer" id="detail-resize" role="separator" tabindex="0" aria-orientation="vertical"
+            aria-controls="detail" aria-label="調整細節面板寬度" title="拖曳或用左右方向鍵調整寬度"></div>
+          <div class="cf-detail-scroll">
           <div class="cf-detail-header">
             <div><span id="detail-kind"></span><h2 id="detail-heading" tabindex="-1"></h2></div>
-            <button id="detail-close" class="tb-btn tb-btn--sm" type="button" aria-label="關閉細節">×</button>
+            <span class="cf-detail-btns"><button class="tb-btn tb-btn--sm cf-pin" type="button" data-pin="right" aria-pressed="false">固定</button><button id="detail-close" class="tb-btn tb-btn--sm" type="button" aria-label="關閉細節">×</button></span>
           </div>
           <div class="cf-actions" id="detail-actions"></div>
           <div class="tb-seg cf-detail-tabs" id="detail-tabs" role="group" aria-label="細節檢視">
@@ -154,9 +160,13 @@
             <button class="tb-seg__btn" data-tab="paths" type="button" aria-pressed="false" hidden>階段路徑</button>
           </div>
           <div id="detail-content" aria-live="polite"></div>
+          </div>
         </aside>
+        <div id="edge-hint" class="cf-edge-hint tb-small" role="status" hidden></div>
       </div>
-      <section id="log-panel" class="cf-log" aria-label="開機 log 對照" hidden>
+      <section id="log-panel" class="cf-log" aria-label="開機 log 對照" data-dock="bottom" hidden>
+        <div class="cf-log-resizer" id="log-resize" role="separator" tabindex="0" aria-orientation="horizontal"
+          aria-controls="log-panel" aria-label="調整 log 面板高度" title="拖曳或用上下方向鍵調整高度"></div>
         <div class="cf-log-head">
           <strong>開機 Log</strong>
           <span id="log-stats" class="tb-small tb-muted"></span>
@@ -173,6 +183,7 @@
           <button id="log-load" class="tb-btn tb-btn--sm" type="button">開啟檔案…</button>
           <button id="log-paste" class="tb-btn tb-btn--sm" type="button">貼上</button>
           <input id="log-file" type="file" accept=".log,.txt,text/plain" hidden>
+          <button class="tb-btn tb-btn--sm cf-pin" type="button" data-pin="bottom" aria-pressed="false">固定</button>
           <button id="log-close" class="tb-btn tb-btn--sm" type="button" aria-label="關閉 log 面板">×</button>
         </div>
         <div id="log-input-box" class="cf-log-input" hidden>
