@@ -5,3 +5,9 @@ __pycache__/
 .venv/
 docs/opencode-skill/
 docs/opencode_adjust_prompt.md
+
+# Local rule sets and updater cache
+/rules/*.json
+!/rules/edk2.json
+/updates/
+/.updates-*.tmp/

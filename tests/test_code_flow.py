@@ -5,6 +5,7 @@ Run:  python -m unittest discover -s tests -v
 
 import http.client
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -1649,8 +1650,8 @@ class WebTests(Base):
         cls.proc.stdout.close()
         super().tearDownClass()
 
-    def request(self, method, path, body=None, headers=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+    def request(self, method, path, body=None, headers=None, *, port=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port or self.port, timeout=10)
         conn.request(method, path, body=body, headers=headers or {})
         resp = conn.getresponse()
         data = json.loads(resp.read() or b"null") if resp.getheader("Content-Type", "").startswith("application/json") else None
@@ -1917,6 +1918,31 @@ class WebTests(Base):
         self.assertEqual((status, data["error"]["code"]), (403, "FORBIDDEN_HOST"))
         status, data = self.request("POST", "/api/index", body=b"{}", headers={"Content-Type": "application/json"})
         self.assertEqual((status, data["error"]["code"]), (403, "MISSING_TOOLBOX_HEADER"))
+
+    def test_standalone_update_rejects_invalid_version(self):
+        headers = {"Content-Type": "application/json", "X-Toolbox-Request": "1"}
+        status, result = self.request("POST", "/api/standalone-update",
+                                      b'{"action":"open","version":"invalid"}', headers)
+        self.assertEqual(status, 200)
+        self.assertFalse(result["ok"])
+        self.assertIn("error", result)
+
+    def test_hub_managed_web_skips_standalone_updates(self):
+        args = [sys.executable, str(ROOT / "code_flow" / "web.py"), "--data-dir", str(self.data),
+                "--port", "0", "--parent-pid", str(os.getpid())]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                line = proc.stdout.readline().strip()
+                port = int(line.rsplit(":", 1)[1])
+                headers = {"Content-Type": "application/json", "X-Toolbox-Request": "1"}
+                status, result = self.request("POST", "/api/standalone-update",
+                                              b'{"action":"check"}', headers, port=port)
+                self.assertEqual((status, result), (200, {"ok": True, "update": None, "managed": True}))
+                status, result = self.request("POST", "/api/standalone-update",
+                                              b'{"action":"open","version":"99.0.0"}', headers, port=port)
+                self.assertEqual((status, result["error"]["code"]), (403, "MANAGED_BY_HUB"))
+            finally:
+                proc.terminate()
 
 
 if __name__ == "__main__":

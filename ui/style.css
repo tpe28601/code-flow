@@ -221,7 +221,10 @@ body.cf-chromeless .cf-main { overflow: hidden; }
 .cf-detail-resizer:hover, .cf-detail-resizer:focus-visible, .cf-detail-resizer.cf-resizing { background: var(--tb-accent); opacity: .6; outline: none; }
 .cf-log-resizer:hover::after, .cf-log-resizer:focus-visible::after, .cf-log-resizer.cf-resizing::after { background: var(--tb-accent); opacity: .6; }
 .cf-log-resizer:focus-visible { outline: none; }
-.cf-toolbar .tb-btn[aria-pressed="true"] { background: var(--tb-accent); border-color: var(--tb-accent); color: var(--tb-accent-fg); }
+.cf-toolbar .tb-btn[aria-pressed="true"],
+:root[data-embedded][data-hub-bg=liquid] .cf-toolbar .tb-btn[aria-pressed="true"] {
+  background-color: var(--tb-accent); border-color: var(--tb-accent); color: var(--tb-accent-fg);
+}
 .cf-toolbar .tb-seg { padding: 2px; }
 .cf-toolbar .tb-seg__btn { min-height: 24px; padding: 0 8px; }
 

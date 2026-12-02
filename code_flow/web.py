@@ -24,6 +24,7 @@ from code_flow import platforms
 from code_flow.indexer import Indexer
 from code_flow.paths import ROOT, ToolError, data_dir, read_json
 from code_flow.query import Flow
+from standalone_update import handle_update
 
 MAX_BODY = 24 * 1024 * 1024   # a full DEBUG boot log can be several MB
 CHILD_CAP = 2000  # most children one expand may return when the page asks for "no limit"
@@ -37,6 +38,7 @@ STATIC_FILES = {
     "/ui-kit.css": ("ui-kit.css", "text/css"),
     "/tb-theme.js": ("tb-theme.js", "text/javascript"),
     "/tb-icons.js": ("tb-icons.js", "text/javascript"),
+    "/tb-standalone-update.js": ("tb-standalone-update.js", "text/javascript"),
     "/vendor/cytoscape.min.js": ("vendor/cytoscape.min.js", "text/javascript"),
     "/vendor/dagre.min.js": ("vendor/dagre.min.js", "text/javascript"),
     "/vendor/cytoscape-dagre.js": ("vendor/cytoscape-dagre.js", "text/javascript"),
@@ -105,6 +107,12 @@ class Api:
                          "uptimeSec": int(time.time() - self.started)}
         if method == "GET" and path == "/api/info":
             return 200, {**self.manifest, "dataDir": str(self.data)}
+        if method == "POST" and path == "/api/standalone-update":
+            if self.server.managed:
+                if body.get("action") == "check":
+                    return 200, {"ok": True, "update": None, "managed": True}
+                raise HttpError(403, "MANAGED_BY_HUB", "請從 Hub 更新工具。")
+            return 200, handle_update(ROOT, body)
         if method == "GET" and path == "/api/platforms":
             return 200, {"ok": True, "platforms": platforms.list_all(self.data), "job": self.job.state,
                          "graphQueries": True, "bootPaths": True}
@@ -389,6 +397,7 @@ def main(argv=None):
         print(str(exc), file=sys.stderr)
         return getattr(exc, "exit_code", 1)
     with server:
+        server.managed = bool(args.parent_pid)
         server.hub_origins = loopback_origins(hub_port)
         server.api = Api(data, manifest, server)
         url = f"http://127.0.0.1:{server.server_port}"

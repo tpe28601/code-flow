@@ -82,25 +82,17 @@
 
   function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 
-  // The canvas needs opaque colors: Hub's glass styles make --tb-surface translucent (white at 7 % in dark), which
-  // the canvas would draw as an almost invisible node or label. Resolve a variable through the browser and lay a
-  // translucent result over the page background.
-  var colorProbe = null;
-  function rgbaOf(value) {
-    if (!colorProbe) { colorProbe = document.createElement('span'); colorProbe.hidden = true; document.body.appendChild(colorProbe); }
-    colorProbe.style.color = '';
-    colorProbe.style.color = value;
-    var m = getComputedStyle(colorProbe).color.match(/[\d.]+/g) || [0, 0, 0];
-    return [+m[0], +m[1], +m[2], m.length > 3 ? +m[3] : 1];
-  }
-  function solidVar(name, under) {
-    var raw = cssVar(name);
-    if (!raw) { return raw; }
-    var c = rgbaOf(raw);
-    if (c[3] >= 0.999) { return raw; }
-    var b = rgbaOf(under || solidVar('--tb-bg', '#808080'));
-    var mix = function (i) { return Math.round(c[i] * c[3] + b[i] * (1 - c[3])); };
-    return 'rgb(' + mix(0) + ', ' + mix(1) + ', ' + mix(2) + ')';
+  // 用瀏覽器解析 Hub 的 color-mix()，並將玻璃色疊在頁面底色上，轉成 Cytoscape 可讀的不透明 RGB。
+  var colorCanvas = document.createElement('canvas');
+  colorCanvas.width = colorCanvas.height = 1;
+  var colorContext = colorCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  function solidVar(name) {
+    colorContext.fillStyle = cssVar('--tb-bg');
+    colorContext.fillRect(0, 0, 1, 1);
+    colorContext.fillStyle = cssVar(name);
+    colorContext.fillRect(0, 0, 1, 1);
+    var pixel = colorContext.getImageData(0, 0, 1, 1).data;
+    return 'rgb(' + pixel[0] + ', ' + pixel[1] + ', ' + pixel[2] + ')';
   }
 
   function graphStyle() {

@@ -8,7 +8,13 @@
 - **MCP server**：給 OpenCode 等 code agent 查詢，依問題單找到正確的 code，不會跑到其他平台的副本。
 - **CLI**：建索引、查詢、匯入開機 log、把 log 對回程式碼。
 
-只用 Python 3.10+ 標準函式庫，完全離線。網頁圖形用 Cytoscape.js＋dagre（MIT，已放在 `ui/vendor/`）。
+分析與建索引使用 Python 3.10+ 標準函式庫，可離線執行。網頁圖形用 Cytoscape.js＋dagre（MIT，已放在 `ui/vendor/`）。
+
+## 安裝與更新
+
+- **透過 Dev-Toolbox Hub**：使用 Hub 0.5.6 以上，在「管理工具」找到 Code Flow 並安裝或更新。Hub 啟動的工具由 Hub 管理更新。
+- **獨立使用**：在 [GitHub Releases](https://github.com/tpe28601/code-flow/releases) 下載 ZIP，解壓後執行 `Run-Web.bat`。完整 ZIP 內附 Windows x64 Python；檔名含 `-lite` 的 ZIP 適用於已有 Python 3.10 以上的環境。更新需要連線 GitHub，下次從原來的 Web、CLI 或 MCP 啟動檔開啟就會載入已安裝的新版本。
+- 個人規則與索引保存在工具資料目錄。要跨版本沿用自訂規則，請放在資料目錄的 `rules/`，或放入平台的 `rules.json`。
 
 ## 快速開始
 
