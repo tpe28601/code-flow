@@ -13,7 +13,7 @@ from code_flow.indexer import Indexer
 from code_flow.paths import ROOT, TOOL_ID, ToolError, data_dir, read_json, read_text
 
 QUERY_TOOLS = ("find_entry", "resolve_module", "get_node", "callers", "callees", "protocol_flow", "trace",
-               "boot_position", "read_code", "index_stats", "children", "search")
+               "boot_position", "read_code", "index_stats", "children", "search", "boot_paths", "search_files")
 
 
 class Parser(argparse.ArgumentParser):
@@ -106,6 +106,10 @@ def run_query(data, platform, tool, args):
             return flow.children(flow.lookup(args["node"])["id"], args.get("limit", 50), args.get("offset", 0))
         if tool == "search":
             return flow.search(args["q"])
+        if tool == "boot_paths":
+            return flow.boot_paths(args["node"], args.get("phase", ""), bool(args.get("guess", 0)))
+        if tool == "search_files":
+            return flow.find_files(str(args["q"]))
         key = {"resolve_module": "module", "get_node": "node", "protocol_flow": "guid", "boot_position": "module"}[tool]
         return getattr(flow, tool)(args[key])
     except KeyError as exc:

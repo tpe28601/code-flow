@@ -4,13 +4,13 @@
 
   var KIND_LABEL = {
     phase: '階段', module: '模組', library: 'Library', function: '函式', protocol: 'Protocol', ppi: 'PPI',
-    guid: 'GUID', event: '事件', smi: 'SMI', pcd: 'PCD', table: '資料表', fv: '韌體卷', more: '更多', mark: '標記'
+    guid: 'GUID', event: '事件', smi: 'SMI', pcd: 'PCD', table: '全域資料', fv: '韌體卷', more: '更多', mark: '標記'
   };
   var EDGE_LABEL = {
     contains: '包含', dispatch: '派送', next: '下一階段', entry: '進入點', calls: '呼叫', calls_via_protocol: '經 Protocol 呼叫',
     registers: '註冊 callback', notify: '通知', smi_handler: 'SMI handler', implemented_by: '實作',
     fp_assign: '函式指標', installs: '安裝', locates: '取得', depends_on: 'DEPEX', reads_pcd: '讀 PCD',
-    writes_pcd: '寫 PCD', uses_table: '用到資料表', table_fn: '表內函式', parallel: '平行／獨立',
+    writes_pcd: '寫 PCD', uses_table: '用到全域資料', table_fn: '表內函式', parallel: '平行／獨立',
     log_loaded: '輸出前最近載入', log_phase: 'log 中於此階段載入'
   };
   function isLogEdge(edge) { return !!LOG_EDGE_HELP[edge.data('kind')]; }
@@ -56,7 +56,7 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var state = { platform: '', expandedBy: {}, expanded: {}, neighborhoods: {}, hiddenKinds: {}, hiddenConf: {}, path: [], keepPath: false,
-    phase: '', span: {}, phaseStats: {}, selected: '', preview: null, indexed: false, graphQueries: false, bootPaths: false, pageSize: 10, mode: 'tree' };
+    phase: '', span: {}, phaseStats: {}, selected: '', preview: null, indexed: false, graphQueries: false, bootPaths: false, pageSize: 10, mode: 'lane', view: 'graph' };
   var history = [], redoHistory = [], HISTORY_MAX = 40;
   var cy = null, graphEpoch = 0, pendingExpand = Object.create(null);
   var detailNode = null, detailEdge = null, detailTab = 'summary', detailRevision = 0, detailWanted = false;
@@ -95,6 +95,13 @@
     return 'rgb(' + pixel[0] + ', ' + pixel[1] + ', ' + pixel[2] + ')';
   }
 
+  // 漸層色票是用空白分開的清單，rgb(…) 裡的空白會讓 Cytoscape 讀錯：一律轉成 #rrggbb。
+  function hexColor(c) {
+    var m = String(c || '').match(/rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/);
+    if (!m) { return String(c || '#888888').trim(); }
+    return '#' + [m[1], m[2], m[3]].map(function (v) { return ('0' + (+v).toString(16)).slice(-2); }).join('');
+  }
+
   function graphStyle() {
     var kinds = ['phase', 'module', 'library', 'function', 'protocol', 'ppi', 'guid', 'event', 'smi', 'pcd', 'table', 'fv', 'more'];
     var text = solidVar('--tb-text'), surface = solidVar('--tb-surface'), muted = solidVar('--tb-muted');
@@ -111,7 +118,10 @@
         'width': 1.6, 'curve-style': 'bezier', 'target-arrow-shape': 'triangle', 'arrow-scale': 0.9,
         'line-color': muted, 'target-arrow-color': muted, 'label': 'data(label)', 'font-size': 9,
         'color': muted, 'text-background-color': solidVar('--tb-bg'), 'text-background-opacity': 0.85,
-        'text-background-padding': 2, 'text-rotation': 'autorotate', 'min-zoomed-font-size': 5.5 } },
+        'text-background-padding': 2, 'text-rotation': 'autorotate', 'min-zoomed-font-size': 5.5,
+        'text-opacity': 0, 'text-background-opacity': 0 } },
+      // 連線文字平常不畫，滑過、選取或連到選取的節點時才顯示。
+      { selector: 'edge:selected, edge.cf-hover, edge.cf-near', style: { 'text-opacity': 1, 'text-background-opacity': 0.85, 'z-index': 9 } },
       { selector: 'edge[confidence = "rule"]', style: { 'line-style': 'dashed' } },
       { selector: 'edge[confidence = "guess"]', style: { 'line-style': 'dotted', 'opacity': 0.55 } },
       { selector: 'edge:selected', style: { 'width': 3.5, 'overlay-color': cssVar('--tb-accent'), 'overlay-opacity': 0.18 } },
@@ -142,6 +152,26 @@
     style.push({ selector: 'edge.cf-log-trail', style: { 'line-color': accent, 'target-arrow-color': accent, 'width': 3.2,
       'opacity': 1 } });
     style.push({ selector: 'edge[kind = "parallel"]', style: { 'line-style': 'dashed', 'target-arrow-shape': 'none' } });
+    if (state.mode !== 'graph') {
+      var border = solidVar('--tb-border') || muted;
+      style.push({ selector: 'node', style: { 'font-size': 12, 'text-justification': 'left', 'text-max-width': 200,
+        'padding': 10, 'border-width': 1, 'line-height': 1.35 } });
+      kinds.forEach(function (k) {
+        if (k === 'phase') { return; }
+        var c = cssVar('--cf-' + k) ? solidVar('--cf-' + k) : muted;
+        style.push({ selector: 'node[kind = "' + k + '"]', style: { 'background-fill': 'linear-gradient',
+          'background-gradient-direction': 'to-right', 'background-gradient-stop-colors': [hexColor(c), hexColor(c), hexColor(surface), hexColor(surface)].join(' '),
+          'background-gradient-stop-positions': '0% 4% 4% 100%' } });
+      });
+      style.push({ selector: 'node[kind = "more"], node[kind = "mark"]', style: { 'background-fill': 'solid' } });
+      style.push({ selector: 'node[?expanded]', style: { 'border-width': 2 } });
+      style.push({ selector: 'node[kind = "phase"]', style: { 'text-justification': 'center', 'border-width': 0 } });
+      style.push({ selector: 'node.cf-start, node.cf-first, node.cf-last', style: { 'border-width': 3, 'border-color': mark } });
+      style.push({ selector: 'node.cf-log-seen', style: { 'border-color': mark, 'border-width': 3, 'border-style': 'dashed' } });
+      style.push({ selector: 'node.cf-log-trail', style: { 'border-color': accent, 'border-width': 3 } });
+      style.push({ selector: 'node.cf-log-current', style: { 'border-color': accent, 'border-width': 5, 'border-style': 'solid' } });
+      void border;
+    }
     if (state.mode === 'graph') {
       // 散開: filled circles with the name underneath, straight-ish lines, like a property-graph browser.
       style.push({ selector: 'node', style: { 'shape': 'ellipse', 'width': 34, 'height': 34, 'padding': 0,
@@ -179,8 +209,9 @@
     }
     badge = badge || n.badge;
     if (n.kind === 'fv') { return (n.expanded ? '▾ ' : '▸ ') + n.name + '\n' + n.count + ' 個模組'; }
-    var sub = n.kind === 'function' && n.module ? '\n' + n.module : (n.kind === 'module' && n.seq ? '\n#' + n.seq + (n.fv ? ' · ' + n.fv : '') : '');
-    return (n.expanded ? '▾ ' : '▸ ') + (n.kind === 'phase' ? '' : '[' + (KIND_LABEL[n.kind] || n.kind) + '] ') + n.name + sub +
+    // 卡片：第一行名稱，第二行「種類 · 模組」，種類顏色畫在左邊的色條。
+    var sub = n.kind === 'function' && n.module ? ' · ' + n.module : (n.kind === 'module' && n.seq ? ' · #' + n.seq + (n.fv ? ' · ' + n.fv : '') : '');
+    return (n.expanded ? '▾ ' : '▸ ') + n.name + '\n' + (KIND_LABEL[n.kind] || n.kind) + sub +
       (badge ? '\n' + badge : '');
   }
 
@@ -243,17 +274,17 @@
     var elements = visibleGraph().not('edge[kind = "wrap"]');
     if (!elements.nodes().length) { return; }
     var bb = elements.boundingBox();
-    var width = Math.max(80, viewWidth()), height = Math.max(80, viewHeight());
+    var top = laneTop(), width = Math.max(80, viewWidth()), height = Math.max(80, viewHeight() - top);
     var zoom = Math.max(cy.minZoom(), Math.min(1.1, (width - 48) / bb.w, (height - 48) / bb.h));
     cy.viewport({ zoom: zoom, pan: { x: width / 2 - (bb.x1 + bb.x2) * zoom / 2,
-      y: height / 2 - (bb.y1 + bb.y2) * zoom / 2 } });
+      y: top + height / 2 - (bb.y1 + bb.y2) * zoom / 2 } });
   }
 
   // The rendered area that is not covered by the floating zoom tools or the bottom detail sheet.
   function visibleArea() {
     var tools = document.querySelector('.cf-viewport-tools');
     var bottom = viewHeight() - (tools ? tools.offsetHeight + 20 : 0);
-    return { x1: 12, y1: 12, x2: Math.max(60, viewWidth() - 12), y2: Math.max(60, bottom) };
+    return { x1: 12, y1: 12 + laneTop(), x2: Math.max(60, viewWidth() - 12), y2: Math.max(60, bottom) };
   }
 
   // Bring an expanded node and its new children into view. Pans as little as possible; zooms out only
@@ -342,7 +373,8 @@
     });
   }
 
-  function layout() {
+  function layout(noFit) {
+    if (state.mode === 'lane') { return laneRelayout(!noFit); }
     var opts = { name: 'dagre', rankDir: 'TB', nodeSep: 24, rankSep: 46, edgeSep: 8, animate: false, fit: false };
     if (state.mode === 'graph') {
       opts = { name: 'cose', randomize: false, animate: false, fit: false,
@@ -363,6 +395,11 @@
   // what it calls below, one rank per step. Nodes not connected to it go to the right of the block.
   function centerLayout(center) {
     if (!center || center.empty()) { return; }
+    if (state.mode === 'lane') {
+      laneRelayout(false);
+      cy.animate({ center: { eles: center } }, { duration: 260, easing: 'ease-out-quad' });
+      return;
+    }
     var shown = visibleGraph().not('edge[kind = "wrap"]'), edges = shown.edges();
     var level = new Map([[center.id(), 0]]), queue = [center];
     while (queue.length) {
@@ -433,9 +470,165 @@
     cy.animate({ center: { eles: center } }, { duration: 260, easing: 'ease-out-quad' });
   }
 
+
+  // ---- 階段泳道（0.6.0）：SEC／PEI／DXE／BDS／SMM 各一欄，沒有階段的節點跟著連到它的節點走 ----
+  var LANE_ORDER = ['SEC', 'PEI', 'DXE', 'BDS', 'SMM', 'OTHER'];
+  var LANE_GAP = 72, LANE_PAD = 26, LANE_CARD_GAP = 22, LANE_ROW_GAP = 30, LANE_PER_ROW = 3;
+  function laneTop() { return state.mode === 'lane' && state.view !== 'chain' ? 34 : 0; }
+  function laneOf(node) {
+    if (node.data('kind') === 'phase') { return node.data('name'); }
+    var phase = node.data('phase');
+    return PHASES.indexOf(phase) >= 0 ? phase : '';
+  }
+  function assignLanes(nodes) {
+    var lanes = new Map();
+    nodes.forEach(function (n) { var l = laneOf(n); if (l) { lanes.set(n.id(), l); } });
+    for (var pass = 0; pass < 6; pass++) {
+      var changed = false;
+      nodes.forEach(function (n) {
+        if (lanes.has(n.id())) { return; }
+        var from = n.incomers('node').intersection(nodes).filter(function (m) { return lanes.has(m.id()); });
+        if (!from.length) { from = n.outgoers('node').intersection(nodes).filter(function (m) { return lanes.has(m.id()); }); }
+        if (from.length) { lanes.set(n.id(), lanes.get(from[0].id())); changed = true; }
+      });
+      if (!changed) { break; }
+    }
+    nodes.forEach(function (n) { if (!lanes.has(n.id())) { lanes.set(n.id(), 'OTHER'); } });
+    return lanes;
+  }
+  function laneBoxes(nodes, lanes) {
+    var boxes = {};
+    nodes.forEach(function (n) {
+      var name = lanes.get(n.id()), b = n.boundingBox(), box = boxes[name];
+      if (!box) { boxes[name] = { name: name, x1: b.x1, x2: b.x2, y1: b.y1, y2: b.y2, count: 0 }; box = boxes[name]; }
+      else { box.x1 = Math.min(box.x1, b.x1); box.x2 = Math.max(box.x2, b.x2); box.y1 = Math.min(box.y1, b.y1); box.y2 = Math.max(box.y2, b.y2); }
+      if (n.data('kind') !== 'phase' && n.data('kind') !== 'more' && n.data('kind') !== 'mark') { box.count++; }
+    });
+    return LANE_ORDER.filter(function (name) { return boxes[name]; }).map(function (name) { return boxes[name]; });
+  }
+  // dagre 決定上下順序，再把每個階段的節點收進自己的欄：同一層最多 3 張卡片一列，各欄從左到右排。
+  function laneArrange(nodes) {
+    var lanes = assignLanes(nodes), groups = {};
+    nodes.forEach(function (n) {
+      if (n.locked()) { return; }
+      var name = lanes.get(n.id());
+      (groups[name] = groups[name] || []).push(n);
+    });
+    var x = 0;
+    cy.batch(function () {
+      LANE_ORDER.forEach(function (name) {
+        var list = groups[name];
+        if (!list) { return; }
+        var rows = [], ranks = new Map();
+        var heads = list.filter(function (n) { return n.data('kind') === 'phase'; });
+        if (heads.length) { rows.push(heads); }
+        list.forEach(function (n) {
+          if (n.data('kind') === 'phase') { return; }
+          var key = Math.round(n.position('y'));
+          if (!ranks.has(key)) { ranks.set(key, []); }
+          ranks.get(key).push(n);
+        });
+        Array.from(ranks.keys()).sort(function (a, b) { return a - b; }).forEach(function (key) {
+          var rank = ranks.get(key).sort(function (a, b) { return a.position('x') - b.position('x'); });
+          for (var i = 0; i < rank.length; i += LANE_PER_ROW) { rows.push(rank.slice(i, i + LANE_PER_ROW)); }
+        });
+        var widthOf = function (row) {
+          return row.reduce(function (sum, n) { return sum + n.boundingBox().w; }, 0) + LANE_CARD_GAP * (row.length - 1);
+        };
+        var laneW = Math.max(200, Math.max.apply(null, rows.map(widthOf)));
+        var y = 0;
+        rows.forEach(function (row) {
+          var h = Math.max.apply(null, row.map(function (n) { return n.boundingBox().h; }));
+          var cx = x + (laneW - widthOf(row)) / 2;
+          row.forEach(function (n) {
+            var w = n.boundingBox().w;
+            n.position({ x: cx + w / 2, y: y + h / 2 });
+            cx += w + LANE_CARD_GAP;
+          });
+          y += h + LANE_ROW_GAP;
+        });
+        x += laneW + LANE_GAP;
+      });
+    });
+    invalidateLanes();
+  }
+  function laneRelayout(fit) {
+    var shown = visibleGraph().not('edge[kind = "wrap"]');
+    if (!shown.nodes().length) { drawLanes(); return; }
+    var run = shown.layout({ name: 'dagre', rankDir: 'TB', nodeSep: 24, rankSep: 46, edgeSep: 8, animate: false, fit: false });
+    run.one('layoutstop', function () {
+      laneArrange(shown.nodes());
+      if (fit) { fitGraph(); }
+    });
+    run.run();
+  }
+  // 泳道模式展開時整張重排：dagre 決定上下順序，階段節點永遠在欄頂，路徑一定由上往下。
+  // 呼叫端常常先加節點、之後才補連線，所以重排延到這一輪程式跑完（連線都到齊）再做，最後把新節點帶進畫面。
+  var lanePending = null;
+  function lanePlace(anchor, fresh, direction) {
+    if (!lanePending) {
+      lanePending = { ids: [], anchor: anchor, direction: direction };
+      setTimeout(function () {
+        var job = lanePending;
+        lanePending = null;
+        if (!cy || state.mode !== 'lane') { return; }
+        laneRelayout(false);
+        var show = cy.collection(job.ids.map(function (id) { return cy.getElementById(id)[0]; }).filter(Boolean));
+        if (job.anchor && job.anchor.nonempty() && job.anchor.inside()) { show = show.union(job.anchor); }
+        if (state.selected && cy.getElementById(state.selected).nonempty()) { show = show.union(cy.getElementById(state.selected)); }
+        revealNodes(show.filter(function (n) { return n.inside(); }), job.direction);
+      }, 0);
+    }
+    fresh.forEach(function (n) { lanePending.ids.push(n.id()); });
+    // 先放在錨點旁邊，重排前那一瞬間不會跑到原點。
+    var at = anchor && anchor.nonempty() ? anchor.position() : null;
+    if (at) { fresh.forEach(function (n, i) { n.position({ x: at.x + 30 * (i % 5), y: at.y + 90 }); }); }
+  }
+  var laneCache = null, laneFrame = 0;
+  function invalidateLanes() { laneCache = null; scheduleLanes(); }
+  function scheduleLanes() {
+    if (laneFrame) { return; }
+    laneFrame = requestAnimationFrame(function () { laneFrame = 0; drawLanes(); });
+  }
+  function drawLanes() {
+    var bands = $('lanes'), heads = $('lane-heads');
+    if (!cy || state.mode !== 'lane' || state.view === 'chain') {
+      bands.textContent = ''; heads.textContent = ''; bands.dataset.key = ''; heads.hidden = true; return;
+    }
+    if (!laneCache) {
+      var nodes = cy.nodes(':visible');
+      laneCache = nodes.length ? laneBoxes(nodes, assignLanes(nodes)) : [];
+    }
+    heads.hidden = !laneCache.length;
+    var w = cy.width(), zoom = cy.zoom(), pan = cy.pan(), key = laneCache.map(function (b) { return b.name + b.count; }).join();
+    if (bands.dataset.key !== key) {
+      bands.dataset.key = key;
+      bands.innerHTML = laneCache.map(function (b) { return '<div class="cf-lane cf-lane--' + b.name + '"></div>'; }).join('');
+      heads.innerHTML = laneCache.map(function (b) {
+        var label = b.name === 'OTHER' ? '其他' : b.name;
+        return b.name === 'OTHER' ? '<span class="cf-lane-head" data-lane="OTHER">' + label + '<span class="cf-lane-n">' + b.count + '</span></span>' :
+          '<button type="button" class="cf-lane-head" data-lane="' + b.name + '" title="跳到 ' + label + ' 階段">' + label +
+          '<span class="cf-lane-n">' + b.count + '</span></button>';
+      }).join('');
+    }
+    // 相鄰兩欄的分界取中點，最左／最右欄延伸到畫布邊，整張畫布都屬於某一欄。
+    laneCache.forEach(function (b, i) {
+      var prev = laneCache[i - 1], next = laneCache[i + 1];
+      var x1 = prev ? ((prev.x2 + b.x1) / 2) * zoom + pan.x : Math.min(0, (b.x1 - LANE_PAD) * zoom + pan.x);
+      var x2 = next ? ((b.x2 + next.x1) / 2) * zoom + pan.x : Math.max(w, (b.x2 + LANE_PAD) * zoom + pan.x);
+      var band = bands.children[i], head = heads.children[i];
+      band.style.left = x1 + 'px'; band.style.width = Math.max(0, x2 - x1) + 'px';
+      var hl = Math.max(4, Math.min(x1 + 6, x2 - 70)), hr = Math.min(w - 4, x2 - 6);
+      head.style.left = hl + 'px';
+      head.style.maxWidth = Math.max(0, hr - hl) + 'px';
+      head.hidden = x2 < 0 || x1 > w || hr - hl < 30;
+    });
+  }
+
   function placeNear(anchor, ids, direction) {
     if (!ids.length) { return; }
     var fresh = cy.collection(ids.map(function (id) { return cy.getElementById(id)[0]; }));
+    if (state.mode === 'lane') { lanePlace(anchor, fresh, direction); return; }
     var occupied = cy.nodes(':visible').not(fresh).map(function (node) { return node.boundingBox(); });
     var zoom = cy.zoom(), pan = cy.pan(), width = Math.max(180, viewWidth());
     var stepX = 184, stepY = 104;
@@ -815,15 +1008,85 @@
   }
 
   function setMode(mode) {
-    state.mode = mode === 'graph' ? 'graph' : 'tree';
-    pref('cf.mode', state.mode);
+    state.mode = mode === 'graph' || mode === 'tree' ? mode : 'lane';
+    pref('cf.mode2', state.mode);
     Array.prototype.forEach.call(document.querySelectorAll('#mode-pick [data-mode]'), function (b) {
       b.setAttribute('aria-pressed', b.dataset.mode === state.mode ? 'true' : 'false');
     });
     if (!cy) { return; }
     cy.style(graphStyle());
     renderCrumbs();
+    invalidateLanes();
     layout();
+  }
+
+  // ---- 呼叫鏈（0.6.0）：把目前的路徑列成一層一層縮排的清單，和流程圖用同一份資料 ----
+  function setView(view) {
+    state.view = view === 'chain' ? 'chain' : 'graph';
+    pref('cf.view', state.view);
+    Array.prototype.forEach.call(document.querySelectorAll('#view-pick [data-view]'), function (b) {
+      b.setAttribute('aria-pressed', b.dataset.view === state.view ? 'true' : 'false');
+    });
+    $('chain').hidden = state.view !== 'chain';
+    document.querySelector('.cf-workspace').classList.toggle('cf-chain-view', state.view === 'chain');
+    renderChain();
+    invalidateLanes();
+    if (state.view === 'graph' && cy) {
+      cy.resize();
+      var picked = state.selected && cy.getElementById(state.selected);
+      if (picked && picked.nonempty() && picked.visible()) { centerNode(picked); }
+    }
+  }
+
+  function chainRelation(from, to) {
+    var a = cy.getElementById(from), b = cy.getElementById(to);
+    var fwd = a.edgesTo(b).filter(function (e) { return !e.hasClass('cf-hidden'); });
+    if (fwd.length) { return { text: EDGE_LABEL[fwd[0].data('kind')] || fwd[0].data('kind'), back: false }; }
+    var rev = b.edgesTo(a);
+    if (rev.length) { return { text: EDGE_LABEL[rev[0].data('kind')] || rev[0].data('kind'), back: true }; }
+    return { text: '', back: false };
+  }
+
+  function renderChain() {
+    var el = $('chain');
+    if (!el || el.hidden) { return; }
+    var path = state.path || [];
+    if (!path.length) {
+      el.dataset.sig = '';
+      el.innerHTML = '<div class="cf-chain-empty"><i data-tb-icon="list-tree" data-size="28"></i><p>還沒有路徑。</p>' +
+        '<p class="tb-small tb-muted">在流程圖上點選節點、雙擊展開下游，或打開「追到開機」，這裡就會把經過的節點一層一層列出來。</p></div>';
+      if (window.TbIcons) { TbIcons.render(el); }
+      return;
+    }
+    // 路徑沒變只換「目前」標記，不重畫清單（重畫會吃掉雙擊的第二下）。
+    var sig = path.join('\n');
+    if (el.dataset.sig === sig && el.querySelector('.cf-chain-list')) {
+      Array.prototype.forEach.call(el.querySelectorAll('.cf-chain-row'), function (li, i) {
+        if (path[i] === state.selected) { li.setAttribute('aria-current', 'true'); } else { li.removeAttribute('aria-current'); }
+      });
+      return;
+    }
+    el.dataset.sig = sig;
+    var rows = path.map(function (id, i) {
+      var node = cy.getElementById(id), d = node.nonempty() ? node.data() : (state.preview && state.preview.id === id ? state.preview : { name: id });
+      var rel = i ? chainRelation(path[i - 1], id) : null;
+      var kind = d.kind || '', lane = node.nonempty() ? (laneOf(node) || '') : (d.phase || '');
+      var module = d.kind === 'function' && d.module ? d.module : (d.kind === 'module' && d.fv ? d.fv : '');
+      return '<li class="cf-chain-row"' + (id === state.selected ? ' aria-current="true"' : '') + '>' +
+        (rel ? '<span class="cf-chain-rel' + (rel.back ? ' cf-chain-rel--back' : '') + '">' + (rel.back ? '↑ ' : '↳ ') + esc(rel.text || '相關') + '</span>' : '') +
+        '<button type="button" data-id="' + esc(id) + '" title="單擊選取，雙擊回到流程圖並定位">' +
+        (kind ? '<span class="cf-kind cf-k-' + esc(kind) + '">' + esc(KIND_LABEL[kind] || kind) + '</span>' : '') +
+        '<span class="cf-chain-name">' + esc(d.name || id) + '</span>' +
+        (module ? '<span class="cf-chain-mod">' + esc(module) + '</span>' : '') +
+        (lane && kind !== 'phase' ? '<span class="cf-chain-phase">' + esc(lane) + '</span>' : '') + '</button></li>';
+    });
+    el.innerHTML = '<div class="cf-chain-head"><strong>呼叫鏈</strong><span class="tb-small tb-muted">' + path.length +
+      ' 層 · 單擊選取，雙擊回到流程圖</span></div><ol class="cf-chain-list">' + rows.join('') + '</ol>';
+    Array.prototype.forEach.call(el.querySelectorAll('.cf-chain-row'), function (li, i) {
+      li.style.marginLeft = Math.min(i, 14) * 18 + 'px';
+    });
+    var current = el.querySelector('[aria-current="true"]');
+    if (current) { current.scrollIntoView({ block: 'nearest' }); }
   }
 
   function collapse(id, neighborhood, quiet) {
@@ -1035,7 +1298,7 @@
 
   function renderCrumbs() {
     var el = $('crumbs');
-    if (!state.path.length) { el.textContent = '單擊選取，空白鍵看細節，雙擊或 Enter 展開下游。'; return; }
+    if (!state.path.length) { el.classList.remove('cf-crumbs--open'); el.textContent = '單擊選取，空白鍵看細節，雙擊或 Enter 展開下游。'; renderChain(); return; }
     var directed = state.path.slice(1).every(function (id, i) {
       return cy.getElementById(state.path[i]).edgesTo(cy.getElementById(id)).filter(':visible').nonempty();
     });
@@ -1044,14 +1307,26 @@
     if (state.path.length === 1 && state.preview) {
       context = [state.preview.phase, state.preview.module].filter(function (part) { return part && part !== state.preview.name; }).join(' › ');
     }
+    // 超過 5 項時只留頭 2 項和最後 3 項，中間收成「… N」，按了才全部展開（換行，最多約三行）。
+    var sig = state.path.join('\n');
+    if (crumbsOpenFor && crumbsOpenFor !== sig) { crumbsOpenFor = ''; }
+    var collapsed = state.path.length > 5 && crumbsOpenFor !== sig, hiddenCount = state.path.length - 5;
+    el.classList.toggle('cf-crumbs--open', !collapsed && state.path.length > 5);
     el.innerHTML = '<span class="cf-crumb-label">' + label + '</span>' + (context ? esc(context) + ' › ' : '') + state.path.map(function (id, i) {
+      if (collapsed && i >= 2 && i < state.path.length - 3) {
+        return i === 2 ? ' › <button type="button" class="cf-crumb-more" data-crumb-more title="顯示中間 ' + hiddenCount +
+          ' 項">… ' + hiddenCount + '</button>' : '';
+      }
       var node = cy.getElementById(id);
       var name = node.nonempty() ? node.data('name') : (state.preview && state.preview.name) || id;
-      return crumbJoint(i ? state.path[i - 1] : null, id) +
-        '<button type="button" data-id="' + esc(id) + '" title="單擊定位，雙擊截短路徑">' + esc(name) + '</button>';
+      return (collapsed && i === state.path.length - 3 ? ' › ' : crumbJoint(i ? state.path[i - 1] : null, id)) +
+        '<button type="button" data-id="' + esc(id) + '" title="' + esc(name) + '（單擊定位，雙擊截短路徑）">' + esc(name) + '</button>';
     }).join('');
+    el.scrollTop = el.scrollHeight;
     highlightCrumb();
+    renderChain();
   }
+  var crumbsOpenFor = '';
 
   // ' › ' between two crumbs, or a marked joint when only a log timing line links them (log player).
   function crumbJoint(from, to) {
@@ -1081,7 +1356,8 @@
       if (trim) { setInspectorOpen(true); }
     } else { select(id, preview, { keepPath: true }); }
     centerNode(cy.getElementById(id));
-    if (shortened) { $('crumbs').querySelectorAll('button[data-id]')[index].focus({ preventScroll: true }); }
+    var crumb = shortened && $('crumbs').querySelector('button[data-id="' + CSS.escape(id) + '"]');
+    if (crumb) { crumb.focus({ preventScroll: true }); }
   }
 
   function previewOnCanvas(node, center) {
@@ -1489,7 +1765,8 @@
     var root = partial.root;
     var html = '<div class="cf-partial"><h3 class="cf-section__title">追到這裡就斷了</h3><p class="tb-small">' +
       (partial.steps ? '往上追了 ' + partial.steps + ' 段，最遠到 <strong>' + esc(root.name) + '</strong>。' :
-        '<strong>' + esc(root.name) + '</strong> 本身就沒有上游。') + esc(partial.reason) + '</p>';
+        partial.code === 'cycle' ? '<strong>' + esc(root.name) + '</strong> 只被自己呼叫。' :
+        '<strong>' + esc(root.name) + '</strong>：') + esc(partial.reason) + '</p>';
     if (partial.steps) {
       html += '<ol class="cf-partial-chain">' + partial.nodes.map(function (node) {
         return '<li><span class="cf-kind cf-k-' + esc(node.kind) + '">' + esc(KIND_LABEL[node.kind] || node.kind) + '</span> ' + esc(node.name) + '</li>';
@@ -1750,10 +2027,48 @@
     });
   }
 
+  // Kind chips over the search results (0.6.0): 全部／函式／模組／Protocol／全域資料／檔案／Debug 字串.
+  var HIT_CATS = [['function', '函式'], ['module', '模組'], ['protocol', 'Protocol／PPI'], ['data', '全域資料'],
+    ['file', '檔案'], ['string', 'Debug 字串'], ['other', '其他']];
+  var hitCat = '';
+  function hitCategory(n) {
+    if (n.string) { return 'string'; }
+    if (n.kind === 'function') { return 'function'; }
+    if (n.kind === 'module' || n.kind === 'library') { return 'module'; }
+    if (['protocol', 'ppi', 'guid', 'event', 'smi'].indexOf(n.kind) >= 0) { return 'protocol'; }
+    if (n.kind === 'pcd' || n.kind === 'table') { return 'data'; }
+    return 'other';
+  }
+  function showKindChips() {
+    var box = $('kind-chips'), counts = {}, total = 0;
+    Array.prototype.forEach.call($('results').children, function (li) {
+      var cat = li.dataset.cat;
+      if (!cat || li.classList.contains('cf-hit-group')) { return; }
+      counts[cat] = (counts[cat] || 0) + 1;
+      total++;
+    });
+    var cats = HIT_CATS.filter(function (c) { return counts[c[0]]; });
+    if (hitCat && !counts[hitCat]) { hitCat = ''; }
+    box.hidden = cats.length < 2;
+    box.innerHTML = box.hidden ? '' : '<button type="button" class="tb-chip" data-cat="" aria-pressed="' + String(!hitCat) +
+      '">全部 <span class="tb-chip__n">' + total + '</span></button>' + cats.map(function (c) {
+        return '<button type="button" class="tb-chip" data-cat="' + c[0] + '" aria-pressed="' + String(hitCat === c[0]) + '">' +
+          esc(c[1]) + ' <span class="tb-chip__n">' + counts[c[0]] + '</span></button>';
+      }).join('');
+    filterHits();
+  }
+  function filterHits() {
+    Array.prototype.forEach.call($('results').children, function (li) {
+      if (li.dataset.cat) { li.hidden = !!hitCat && li.dataset.cat !== hitCat; }
+    });
+  }
+
   function search() {
     var q = $('q').value.trim(), platform = state.platform, revision = ++searchRevision;
     clearTimeout(searchTimer);
     $('results').innerHTML = '';
+    showKindChips();
+    if (q.length === 1 && platform && state.indexed) { $('results').innerHTML = '<li class="tb-muted">請至少輸入 2 個字元。</li>'; }
     if (q.length < 2 || !platform || !state.indexed) { return; }
     searchTimer = setTimeout(function () {
       $('results').innerHTML = '<li class="tb-muted">搜尋中…</li>';
@@ -1770,12 +2085,13 @@
           var n = r.results[i], where = [n.phase, n.module].filter(Boolean).join(' › ') || n.at || '';
           var title = n.string ? '在 ' + esc(n.name) + ' 裡找到字串' : esc(n.name);
           var drawn = cy.getElementById(n.id), onCanvas = drawn.nonempty() && !drawn.hasClass('cf-hidden-node');
-          return '<li class="cf-hit"><button type="button" data-i="' + i + '" title="' + (onCanvas ? '已在畫布上：定位到它' : '加入畫布並定位') +
-            '"><span class="cf-hit-act">' + (onCanvas ? '定位' : '加入') + '</span><span class="cf-kind cf-k-' +
-            esc(n.kind) + '">' + esc(KIND_LABEL[n.kind] || n.kind) + '</span> ' + title + '<span class="cf-sub">' +
+          return '<li class="cf-hit" data-cat="' + hitCategory(n) + '"><button type="button" data-i="' + i + '" title="' + (onCanvas ? '已在畫布上：定位到它' : '加入畫布並定位') +
+            '"><span class="cf-hit-line"><span class="cf-kind cf-k-' + esc(n.kind) + '">' + esc(KIND_LABEL[n.kind] || n.kind) +
+            '</span><span class="cf-hit-name" title="' + esc(n.name) + '">' + title + '</span><span class="cf-hit-act">' + (onCanvas ? '定位' : '加入') +
+            '</span></span><span class="cf-sub">' +
             esc(n.string || where) + '</span>' + (n.string && where ? '<span class="cf-sub">' + esc(where) + '</span>' : '') +
-            '</button><button class="cf-hit-peek" type="button" data-peek="' + i + '" title="只看細節，不改動畫布" aria-label="預覽 ' +
-            esc(n.name) + '">預覽</button></li>';
+            '</button><button class="cf-hit-peek" type="button" data-peek="' + i + '" title="預覽：只看細節，不改動畫布" aria-label="預覽 ' +
+            esc(n.name) + '"><i data-tb-icon="eye" data-size="14"></i></button></li>';
         }
         var html = nodes.map(row).join('');
         // Source files whose name matches: one collapsed group each, listing the functions and tables in it.
@@ -1783,7 +2099,7 @@
           var start = r.results.length;
           r.results.push.apply(r.results, f.items);
           var base = f.file.split('/').pop(), id = 'hit-file-' + k;
-          html += '<li class="cf-hit-file"><button type="button" class="cf-hit-file-toggle" aria-expanded="false" aria-controls="' + id +
+          html += '<li class="cf-hit-file" data-cat="file"><button type="button" class="cf-hit-file-toggle" aria-expanded="false" aria-controls="' + id +
             '" title="' + esc(f.file) + '"><span class="cf-kind cf-k-file">檔案</span> ' + esc(base) + '<span class="cf-hit-act">' +
             f.count + ' 個</span><span class="cf-sub">' + esc([f.phase, f.module].filter(Boolean).join(' › ') || f.file) +
             '</span></button><ul id="' + id + '" class="cf-hit-file-items" hidden>' +
@@ -1792,9 +2108,13 @@
         });
         if (r.files && r.files.length >= 8) { html += '<li class="tb-muted cf-sub">符合的檔案只列前 8 個，打完整檔名或加上路徑可以縮小範圍。</li>'; }
         if (strings.length) {
-          html += '<li class="cf-hit-group">Debug 字串命中（' + strings.length + '）</li>' + strings.map(row).join('');
+          html += '<li class="cf-hit-group" data-cat="string">Debug 字串命中（' + strings.length + '）</li>' + strings.map(row).join('');
         }
+        // Why no file matched (too short, a type the index does not read, not built here…).
+        if (r.fileNote) { html = '<li class="tb-muted cf-sub cf-file-note">' + esc(r.fileNote.reason) + '</li>' + html; }
         $('results').innerHTML = html || '<li class="tb-muted">找不到</li>';
+        if (window.TbIcons) { TbIcons.render($('results')); }
+        showKindChips();
         $('results').onclick = function (ev) {
           var peek = ev.target.closest('button[data-peek]'), button = ev.target.closest('button[data-i]');
           var toggle = ev.target.closest('.cf-hit-file-toggle');
@@ -1808,6 +2128,7 @@
             $('detail-heading').focus();
           } else if (button) {
             addFromSearch(r.results[+button.dataset.i]);
+            closeSearchDrawer();
             $('graph').focus();
           }
         };
@@ -2128,12 +2449,12 @@
 
   // Several boots in one capture: a PEIM loaded after DXE drivers starts the next boot (EDK2 core lines,
   // any platform). A line that is exactly "Cold boot" means memory was trained: a cold boot.
-  var BOOT_PEIM = /Loading PEIM at /, BOOT_DRIVER = /Loading driver at 0x[0-9A-Fa-f]+ EntryPoint=0x[0-9A-Fa-f]+ (\S+?)(?:\.efi)?\s*$/i,
+  var BOOT_PEIM = /Loading PEIM at /, BOOT_PEIM_NAME = /Loading PEIM at 0x[0-9A-Fa-f]+ EntryPoint=0x[0-9A-Fa-f]+ (\S+?)(?:\.efi)?\s*$/i, BOOT_DRIVER = /Loading driver at 0x[0-9A-Fa-f]+ EntryPoint=0x[0-9A-Fa-f]+ (\S+?)(?:\.efi)?\s*$/i,
     BOOT_COLD = /^\s*Cold boot\s*$/i, BOOT_SESSION = /=~=~=~=~=/;
   function splitBoots(lines) {
     var boots = [], cur = null, dxe = false;
     function start(i) {
-      cur = { seq: boots.length + 1, start: i + 1, cold: false, peims: 0, drivers: 0, asserts: 0, last: '' };
+      cur = { seq: boots.length + 1, start: i + 1, cold: false, peims: 0, drivers: 0, asserts: 0, last: '', names: new Set() };
       boots.push(cur);
       dxe = false;
     }
@@ -2145,7 +2466,11 @@
         continue;
       }
       if (line.indexOf('Loading PEIM') >= 0 && BOOT_PEIM.test(line)) {
-        if (!cur || dxe) { start(i); }
+        // Same rule as code_flow/boots.py: a PEIM after DXE drivers, or the same PEIM loaded again
+        // (a reset while still in PEI), starts a new boot.
+        var pm = BOOT_PEIM_NAME.exec(line), peim = pm ? pm[1].toLowerCase() : '';
+        if (!cur || dxe || (peim && cur.names.has(peim))) { start(i); }
+        if (peim) { cur.names.add(peim); }
         cur.peims++;
       }
       var m = line.indexOf('Loading driver') >= 0 && BOOT_DRIVER.exec(line);
@@ -2157,7 +2482,7 @@
       if (BOOT_COLD.test(line)) { cur.cold = true; }
       if (logState.asserts.has(i + 1)) { cur.asserts++; }
     }
-    boots.forEach(function (b, k) { b.end = k + 1 < boots.length ? boots[k + 1].start - 1 : lines.length; });
+    boots.forEach(function (b, k) { b.end = k + 1 < boots.length ? boots[k + 1].start - 1 : lines.length; delete b.names; });
     return boots;
   }
 
@@ -2941,12 +3266,11 @@
     return api('/api/platforms').then(function (r) {
       if (revision !== platformLoad) { return; }
       var sel = $('platform');
-      sel.innerHTML = r.platforms.map(function (p) {
-        return '<option value="' + esc(p.name) + '">' + esc(p.name) + (p.indexed ? '' : '（未索引）') + '</option>';
-      }).join('');
+      fillPlatforms(r.platforms);
       var saved = select || (function () { try { return localStorage.getItem('cf.platform'); } catch (e) { return null; } })();
       if (saved && r.platforms.some(function (p) { return p.name === saved; })) { sel.value = saved; }
       switchPlatform(sel.value);
+      announcePlatforms();
       var current = r.platforms.filter(function (p) { return p.name === state.platform; })[0];
       state.indexed = !!(current && current.indexed);
       state.graphQueries = r.graphQueries === true;
@@ -2974,18 +3298,36 @@
     });
   }
 
+  // The platform list for the header picker and the 平台與索引 page (plat.js listens to cf-platforms).
+  var platformRows = [];
+  function fillPlatforms(rows) {
+    platformRows = rows || [];
+    $('platform').innerHTML = platformRows.map(function (p) {
+      return '<option value="' + esc(p.name) + '">' + esc(p.name) + (p.error ? '（設定壞了）' : p.indexed ? '' : '（未索引）') + '</option>';
+    }).join('');
+  }
+  function announcePlatforms() {
+    document.dispatchEvent(new CustomEvent('cf-platforms', { detail: { platforms: platformRows, current: state.platform } }));
+  }
+
+  // A finished or stopped job is only reported when this page saw it running, so an old result from
+  // before the page was opened does not show up again (0.6.0).
+  var jobSeenRunning = {};
   function showJob(job) {
     var el = $('job');
     indexJob = job;
     clearTimeout(jobTimer);
     updatePlatformControls();
+    document.dispatchEvent(new CustomEvent('cf-job', { detail: { job: job } }));
     if (!job || job.state === 'idle') { el.textContent = ''; return; }
+    var seen = job.id != null && jobSeenRunning[job.id];
     if (job.state === 'running') {
+      if (job.id != null) { jobSeenRunning[job.id] = true; }
       el.textContent = '索引中（' + job.platform + '）：' + (job.message || job.stage || '');
       jobTimer = setTimeout(function () {
         api('/api/job').then(function (r) {
           showJob(r.job);
-          if (r.job.state === 'done') { indexDone(r.job); }
+          if (r.job.state === 'done' || r.job.state === 'stopped') { indexDone(r.job); }
         }).catch(function () {
           // One failed poll must not freeze the status at 索引中: say so and keep asking, a little slower.
           el.textContent = '索引中（' + job.platform + '）：暫時取不到進度，稍後重試…';
@@ -2993,8 +3335,12 @@
           jobTimer = setTimeout(function () { showJob(job); }, 5000);
         });
       }, 1500);
+    } else if (!seen) {
+      el.textContent = '';
     } else if (job.state === 'done') {
       el.textContent = '索引完成（' + job.platform + '，' + job.seconds + ' 秒）';
+    } else if (job.state === 'stopped') {
+      el.textContent = '已停止建立索引（' + job.platform + '），沿用原本的索引。';
     } else if (job.state === 'failed') {
       el.textContent = '索引失敗：' + (job.error && job.error.message);
     }
@@ -3003,6 +3349,7 @@
   // A finished index refreshes the platform list only. The canvas being looked at stays: a platform that had
   // no index yet loads at once, the one on screen offers 套用新索引, another platform changes nothing here.
   function indexDone(job) {
+    if (job.state === 'stopped') { refreshPlatformList().catch(showError); return; }
     if (job.platform === state.platform && !state.indexed) { loadPlatforms(state.platform).catch(showError); return; }
     var revision = platformLoad;
     platformRefreshJob = null;
@@ -3022,19 +3369,17 @@
     var revision = platformLoad;
     return api('/api/platforms').then(function (r) {
       if (revision !== platformLoad) { return; }
-      var sel = $('platform');
-      sel.innerHTML = r.platforms.map(function (p) {
-        return '<option value="' + esc(p.name) + '">' + esc(p.name) + (p.indexed ? '' : '（未索引）') + '</option>';
-      }).join('');
-      sel.value = state.platform;
+      fillPlatforms(r.platforms);
+      $('platform').value = state.platform;
+      announcePlatforms();
     });
   }
 
   function startIndex(name) {
-    if (indexStarting) { return; }
+    if (indexStarting) { return Promise.resolve(); }
     indexStarting = true;
     updatePlatformControls();
-    api('/api/index', null, { platform: name }).then(function (r) { showJob(r.job); }).catch(showError).finally(function () {
+    return api('/api/index', null, { platform: name }).then(function (r) { showJob(r.job); }).catch(showError).finally(function () {
       indexStarting = false;
       updatePlatformControls();
     });
@@ -3061,7 +3406,12 @@
     document.body.classList.toggle('cf-no-left', !open);
     if (open) { peekDock('left'); }
     updateSearchControls();
-    pref('cf.cf-no-left', open ? '0' : '1');
+    if (!narrowSearch()) { pref('cf.cf-no-left', open ? '0' : '1'); }
+  }
+  // ≤1100px 的搜尋是浮在畫布上的抽屜：選了結果或點到外面就收起，也不改寬畫面的偏好。
+  function narrowSearch() { return window.innerWidth <= 1100 && window.innerWidth > 700 && !document.body.classList.contains('cf-auto-left'); }
+  function closeSearchDrawer() {
+    if (narrowSearch() && searchPanelOpen()) { document.body.classList.add('cf-no-left'); updateSearchControls(); }
   }
 
   function initSidebarResize() {
@@ -3126,6 +3476,7 @@
     var graph = $('graph'), width = graph.clientWidth, height = graph.clientHeight;
     new ResizeObserver(function () {
       var nextWidth = graph.clientWidth, nextHeight = graph.clientHeight;
+      if (!nextWidth || !nextHeight) { return; }  // 切到別的分頁時畫布是 0×0，回來再算
       if (nextWidth === width && nextHeight === height) { return; }
       var pan = cy.pan();
       cy.resize();
@@ -3296,10 +3647,15 @@
 
   function restorePrefs() {
     if (pref('cf.cf-no-left') === '1') { setSearchOpen(false); }
+    // 窄畫面（例如嵌在 Hub 裡）搜尋改成抽屜：一開始收起，不記到偏好。
+    else if (window.innerWidth <= 1100) { document.body.classList.add('cf-no-left'); updateSearchControls(); }
     var size = pref('cf.pageSize');
     if (size != null && $('page-size').querySelector('option[value="' + size + '"]')) { $('page-size').value = size; }
     state.pageSize = +$('page-size').value;
-    if (pref('cf.mode') === 'graph') { setMode('graph'); }
+    // 0.6.0 起預設是泳道；以前選過「散開」的人保留散開。
+    var mode = pref('cf.mode2') || (pref('cf.mode') === 'graph' ? 'graph' : 'lane');
+    if (mode !== 'lane') { setMode(mode); } else { setMode('lane'); }
+    if (pref('cf.view') === 'chain') { setView('chain'); }
     setPointer(pref('cf.pointer') === 'select' ? 'select' : 'pan');
     var phase = pref('cf.phase');
     if (phase && PHASES.indexOf(phase) >= 0) { state.phase = phase; }
@@ -3347,8 +3703,19 @@
     var selectionFrame;
     cy.on('select unselect boxend', function () {
       if (selectionFrame) { return; }
-      selectionFrame = requestAnimationFrame(function () { selectionFrame = null; updateSelectionBar(); });
+      selectionFrame = requestAnimationFrame(function () {
+        selectionFrame = null;
+        updateSelectionBar();
+        cy.edges('.cf-near').removeClass('cf-near');
+        cy.nodes(':selected').connectedEdges().addClass('cf-near');
+      });
     });
+    cy.on('mouseover', 'edge', function (ev) { ev.target.addClass('cf-hover'); });
+    cy.on('mouseout', 'edge', function (ev) { ev.target.removeClass('cf-hover'); });
+    cy.on('mouseover', 'node', function (ev) { ev.target.connectedEdges().addClass('cf-hover'); });
+    cy.on('mouseout', 'node', function (ev) { ev.target.connectedEdges().removeClass('cf-hover'); });
+    cy.on('viewport resize', scheduleLanes);
+    cy.on('position add remove class', invalidateLanes);
     buildFilters();
     buildLegend();
     initLogPanel();
@@ -3382,6 +3749,25 @@
     });
     $('btn-only-phase').addEventListener('click', function () {
       if (state.indexed && state.jumpPhase) { showView(state.jumpPhase); }
+    });
+    $('view-pick').addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-view]');
+      if (b && b.dataset.view !== state.view) { setView(b.dataset.view); }
+    });
+    $('lane-heads').addEventListener('click', function (ev) {
+      var b = ev.target.closest('button[data-lane]');
+      if (b && state.indexed) { jumpToPhase(b.dataset.lane); }
+    });
+    $('chain').addEventListener('click', function (ev) {
+      var b = ev.target.closest('button[data-id]');
+      if (b) { navigateCrumb(b.dataset.id, false); renderChain(); }
+    });
+    $('chain').addEventListener('dblclick', function (ev) {
+      var b = ev.target.closest('button[data-id]');
+      if (!b) { return; }
+      setView('graph');
+      var node = cy.getElementById(b.dataset.id);
+      if (node.nonempty()) { centerNode(node); }
     });
     $('mode-pick').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-mode]');
@@ -3423,6 +3809,7 @@
       applyDocks(true);
     });
     document.addEventListener('keydown', function (ev) {
+      if ($('pg-flow').hidden) { return; }  // 平台與索引頁：流程圖的快速鍵不作用
       var typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName) || ev.target.isContentEditable;
       if (ev.key === 'Escape' && !document.querySelector('dialog[open]')) {
         var menu = document.querySelector('.cf-menu[open]');
@@ -3501,6 +3888,7 @@
     $('file-json').addEventListener('change', function () { if (this.files[0]) { importJson(this.files[0]); } this.value = ''; });
     $('q').addEventListener('input', search);
     $('crumbs').addEventListener('click', function (ev) {
+      if (ev.target.closest('[data-crumb-more]')) { crumbsOpenFor = state.path.join('\n'); renderCrumbs(); return; }
       var b = ev.target.closest('button[data-id]');
       if (b) { navigateCrumb(b.dataset.id, false); }
     });
@@ -3589,16 +3977,35 @@
         TbTheme.set(cur === 'dark' ? 'light' : 'dark');
       });
     }
-    $('btn-add').addEventListener('click', function () { $('add-error').textContent = ''; $('dlg-add').showModal(); });
-    $('form-add').addEventListener('submit', function (ev) {
-      if (ev.submitter && ev.submitter.value !== 'ok') { return; }
-      ev.preventDefault();
-      var body = { name: $('f-name').value.trim(), repo: $('f-repo').value.trim(), buildDir: $('f-build').value.trim(),
-        fdf: $('f-fdf').value.trim(), infList: $('f-inf').value.trim(), imageReport: $('f-image').value.trim() };
-      api('/api/platforms', null, body).then(function () {
-        $('dlg-add').close();
-        return loadPlatforms(body.name).then(function () { startIndex(body.name); });
-      }).catch(function (err) { $('add-error').textContent = err.message; });
+    // 平台與索引頁（plat.js）用這些：重新載入清單、切換目前平台、開始建立索引。
+    window.CodeFlow = {
+      platform: function () { return state.platform; },
+      platforms: function () { return platformRows; },
+      job: function () { return indexJob; },
+      reload: function (select) { return loadPlatforms(select === undefined ? state.platform : select); },
+      refresh: function () { return refreshPlatformList(); },
+      use: function (name) {
+        if (!name || name === state.platform) { return Promise.resolve(); }
+        $('platform').value = name;
+        switchPlatform(name);
+        return loadPlatforms(name);
+      },
+      startIndex: startIndex,
+      watchJob: function (job) { showJob(job); },
+      toast: toast,
+      error: showError
+    };
+    document.addEventListener('pointerdown', function (ev) {
+      if (narrowSearch() && searchPanelOpen() && !ev.target.closest('.cf-dock-left, #btn-left, .tb-menu, dialog')) { closeSearchDrawer(); }
+    });
+    $('kind-chips').addEventListener('click', function (ev) {
+      var chip = ev.target.closest('.tb-chip');
+      if (!chip) { return; }
+      hitCat = chip.dataset.cat || '';
+      $('kind-chips').querySelectorAll('.tb-chip').forEach(function (c) {
+        c.setAttribute('aria-pressed', String((c.dataset.cat || '') === hitCat));
+      });
+      filterHits();
     });
     var link = readHash();
     if (link.p) { state.phase = PHASES.indexOf(link.ph) >= 0 ? link.ph : ''; }
@@ -3613,7 +4020,7 @@
       if (platformStatus === 'error') {
         if (hashReady) { loadPlatforms(platformSelection).catch(showError); }
         else { loadInitialPlatforms(platformSelection); }
-      } else if (!state.platform) { $('btn-add').click(); }
+      } else if (!state.platform) { document.dispatchEvent(new CustomEvent('cf-add-platform')); }
       else { $('btn-index').click(); }
     });
     loadInitialPlatforms(link.p || undefined);

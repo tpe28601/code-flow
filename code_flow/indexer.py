@@ -11,8 +11,8 @@ from pathlib import Path
 import re
 import time
 
-from code_flow import cscan, db, edkparse, sources
-from code_flow.paths import ROOT, ToolError, read_json, read_text, replace_file
+from code_flow import cscan, db, edkparse, platforms, sources
+from code_flow.paths import ROOT, IndexLock, ToolError, read_json, read_text, replace_file
 
 C_EXT = (".c", ".cpp")
 ASM_EXT = (".nasm", ".asm", ".s")
@@ -233,15 +233,18 @@ def guid_kind(name, decinfo):
     return "guid"
 
 
-def finish(out, wait=30.0, keep=2):
-    """Publish a finished `flow.db.tmp`: rename it to a new `flow-<stamp>.db`, point `current.txt` at it,
-    then remove older databases that nobody holds open any more, keeping the newest `keep` (the new one
-    included) so the previous index stays around for before/after comparisons. Nothing here replaces an
-    open file."""
+def finish(out, wait=30.0, keep=2, tmp=None):
+    """Publish a finished build (`flow*.db.tmp`): rename it to a new `flow-<stamp>.db`, point `current.txt`
+    at it, then remove older databases that nobody holds open any more, keeping the newest `keep` (the new
+    one included) so the previous index stays around for before/after comparisons. Nothing here replaces an
+    open file. Without `tmp` (`index --finish`), the newest finished build in the folder is used."""
     folder = Path(out).parent
-    tmp = folder / "flow.db.tmp"
+    if tmp is None:
+        built = sorted(folder.glob("flow*.db.tmp"), key=lambda p: p.stat().st_mtime)
+        tmp = built[-1] if built else folder / "flow.db.tmp"
+    tmp = Path(tmp)
     if not tmp.is_file():
-        raise ToolError("NOTHING_TO_FINISH", "沒有已完成但尚未換上的索引（flow.db.tmp）。", 1)
+        raise ToolError("NOTHING_TO_FINISH", "沒有已完成但尚未換上的索引（flow*.db.tmp）。", 1)
     new = folder / f"flow-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1000000:06d}.db"
     os.replace(tmp, new)
     pointer = folder / "current.txt.tmp"
@@ -333,12 +336,19 @@ HANDOFF_BODY = re.compile(r"(?:\breturn\s+|\*\s*\w+\s*=\s*|(?:->|\.)\s*(?:Ppi|In
 
 
 class Indexer:
-    def __init__(self, platform, out_path, progress=None, rules_path=None, keep=None):
+    def __init__(self, platform, out_path, progress=None, rules_path=None, keep=None, cancel=None):
         self.keep = keep
+        self.cancel = cancel          # threading.Event: set it to stop the run (web 停止, 0.6.0)
+        self._ticks = 0
         self.p = platform
         self.repo = Path(platform["repo"])
         self.out = Path(out_path)
-        self.progress = progress or (lambda stage, msg: None)
+        report = progress or (lambda stage, msg: None)
+
+        def progress_and_check(stage, message):
+            self.check_cancel()
+            report(stage, message)
+        self.progress = progress_and_check
         self.rules, self.rule_files = load_rules(rules_path or ROOT / "rules" / "edk2.json", self.out)
         self.rule_by_name = {r["name"]: r for r in self.rules["calls"]}
         self.service_roots = set(self.rules.get("serviceRoots", []))
@@ -364,7 +374,17 @@ class Indexer:
         except ValueError:
             return Path(path).as_posix()
 
+    def check_cancel(self):
+        if self.cancel is not None and self.cancel.is_set():
+            raise ToolError("CANCELLED", "已停止建立索引，原本的索引沒有變動。", 1)
+
+    def tick(self):
+        self._ticks += 1
+        if self._ticks % 2000 == 0:
+            self.check_cancel()
+
     def check_size(self, stage):
+        self.check_cancel()
         self.conn.commit()
         size = self.tmp.stat().st_size
         if size > self.limit_bytes:
@@ -376,9 +396,20 @@ class Indexer:
             "SELECT name, COUNT(*) c FROM unresolved GROUP BY name ORDER BY c DESC LIMIT 20").fetchall()
         return [{"name": n, "count": c} for n, c in rows]
 
+    def source_status(self, path, module, status):
+        """Every file an INF lists, with what happened to it, so a file search that finds no symbols can say
+        why (0.5.2): scanned (it may still have no functions), missing, type_not_indexed, other_toolchain,
+        not_in_image."""
+        self.conn.execute("INSERT INTO sources VALUES(?,?,?)", (self.rel(path), module, status))
+
+    def record_dropped(self, rec):
+        for src in rec["info"]["sources"]:
+            self.source_status(src, rec["info"]["name"], "not_in_image")
+
     def node(self, nid, kind, name, phase="", module="", file="", line_start=None, line_end=None, attrs=None):
         if nid in self.nodes:
             return nid
+        self.tick()
         self.nodes.add(nid)
         self.conn.execute("INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?,?)",
                           (nid, kind, name, phase, module, file, line_start, line_end,
@@ -391,6 +422,7 @@ class Indexer:
         if key in self.edge_keys:
             return
         self.edge_keys.add(key)
+        self.tick()
         self.edge_pairs.add((src, dst, kind))
         if kind in REF_KINDS:
             refs = self.__dict__.setdefault("in_refs", defaultdict(set))
@@ -414,10 +446,21 @@ class Indexer:
 
     # ---------- run ----------
     def run(self):
-        started = time.monotonic()
         self.out.parent.mkdir(parents=True, exist_ok=True)
-        self.tmp = self.out.parent / "flow.db.tmp"
-        self.tmp.unlink(missing_ok=True)
+        # One run per platform across processes (web, CLI, a second window): two runs used to share
+        # flow.db.tmp and delete each other's file (0.6.0).
+        with IndexLock(self.out.parent):
+            return self._run()
+
+    def _run(self):
+        started = time.monotonic()
+        folder = self.out.parent
+        for old in folder.glob("flow*.db.tmp"):
+            try:
+                old.unlink()      # left by a run that was stopped or crashed; nobody else builds now
+            except OSError:
+                pass
+        self.tmp = folder / f"flow-build-{os.getpid()}-{time.time_ns()}.db.tmp"
         self.conn = db.create(self.tmp)
         self.nodes, self.edge_keys, self.edge_pairs = set(), set(), set()
         self.raw_lines = {}
@@ -441,7 +484,7 @@ class Indexer:
                 self.warnings.append("TU 找不到的標頭（前 15）：" + "、".join(
                     f"{n}×{c}" for n, c in self._missing_headers.most_common(15)))
             meta = {"platform": self.p["name"], "repo": str(self.repo), "createdAt": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "gitHead": self.git_head(), "seconds": round(time.monotonic() - started, 1),
+                    "gitHead": platforms.git_head(self.repo), "seconds": round(time.monotonic() - started, 1),
                     "stats": dict(self.stats), "warnings": self.warnings[:200], "rules": self.rule_files}
             for key, value in meta.items():
                 self.conn.execute("INSERT INTO meta VALUES(?,?)", (key, json.dumps(value, ensure_ascii=False)))
@@ -453,19 +496,11 @@ class Indexer:
             self.conn.close()
             self.tmp.unlink(missing_ok=True)
             raise
-        finish(self.out, keep=self.keep if self.keep else (self.p.get("limits") or {}).get("keep_dbs", 2))
+        finish(self.out, keep=self.keep if self.keep else (self.p.get("limits") or {}).get("keep_dbs", 2), tmp=self.tmp)
         return meta
 
     def git_head(self):
-        head = self.repo / ".git" / "HEAD"
-        try:
-            ref = head.read_text().strip()
-            if ref.startswith("ref:"):
-                target = self.repo / ".git" / ref[5:].strip()
-                return target.read_text().strip()[:12] if target.exists() else ref[5:]
-            return ref[:12]
-        except OSError:
-            return ""
+        return platforms.git_head(self.repo)
 
     # ---------- stage 1: modules ----------
     def stage_modules(self):
@@ -482,6 +517,8 @@ class Indexer:
                 continue
             info = edkparse.parse_inf(rec["inf"], rec["arch"] or None, self.families)
             self.stats["sources.other_toolchain"] += len(info["skippedSources"])
+            for token in info["skippedSources"]:
+                self.source_status(Path(rec["inf"]).parent / token, info["name"], "other_toolchain")
             mid = f"mod:{self.rel(rec['inf'])}@{rec['arch'] or 'ANY'}"
             rec.update(id=mid, info=info)
             seen[key] = rec
@@ -508,6 +545,7 @@ class Indexer:
                     linked.add(lib)
                     todo.extend(self.modules[lib]["libIds"])
             for mid in [m for m, rec in self.modules.items() if rec["info"]["libraryClass"] and m not in linked]:
+                self.record_dropped(self.modules[mid])
                 del self.modules[mid]
                 self.stats["image.libraries_unused"] += 1
         # A library resolves its own calls against the libraries linked next to it.
@@ -630,11 +668,29 @@ class Indexer:
                 self.stats["image.outside_skipped"] += 1
         self.stats["image.files"] = len(report["files"])
         self.stats["image.modules_in_image"] = len(place)
+        # What the image holds that no indexed module accounts for (Round-13 #1): nested FV images,
+        # extra copies of a file already counted, and prebuilt FFS files without source.
+        fv_names = {name for name, _ in report["fvs"]}
+        claimed_at = {index for index, _ in place.values()}
+        claimed_guids = {report["files"][index][1] for index in claimed_at}
+        seen = set()
+        for index, (_, guid, name) in enumerate(report["files"]):
+            if index in claimed_at:
+                seen.add(guid)
+                continue
+            if name.upper() in fv_names:
+                self.stats["image.nested_fvs"] += 1
+            elif guid in claimed_guids or guid in seen:
+                self.stats["image.duplicate_copies"] += 1
+            else:
+                self.stats["image.prebuilt_ffs"] += 1
+            seen.add(guid)
         if len(place) * 3 < len(drivers):
             self.warnings.append(f"映像內容報告只對到 {len(place)}/{len(drivers)} 個模組，看起來不是這個建置的報告，沒有套用：{path}")
             return False
         dropped = [rec for rec in drivers if rec["id"] not in place]
         for rec in dropped:
+            self.record_dropped(rec)
             del self.modules[rec["id"]]
         self.stats["image.modules_not_in_image"] = len(dropped)
         if skipped:
@@ -738,7 +794,11 @@ class Indexer:
             for src in rec["info"]["sources"]:
                 ext = src.suffix.lower()
                 if ext not in C_EXT + H_EXT + ASM_EXT:
+                    # .asl / .vfr / .uni / images …: not read by the indexer (Round-13 #3).
+                    self.stats[f"scan.file_types.skipped{ext or '.(none)'}"] += 1
+                    self.source_status(src, rec["info"]["name"], "type_not_indexed")
                     continue
+                self.stats[f"scan.file_types.scanned{ext}"] += 1
                 if not src.is_file():
                     found = self.packages_source(rec["inf"], src)
                     same = []
@@ -753,6 +813,7 @@ class Indexer:
                                 self.warnings.append(f"{Path(rec['inf']).name} 的 {src.name} 不在 INF 旁邊，"
                                                      f"改用 repo 裡唯一的同名檔：{self.rel(found)}")
                     if not found:
+                        self.source_status(src, rec["info"]["name"], "missing")
                         self.unresolved(self.rel(src), None, src.name, "missing_source")
                         self.stats["sources.missing"] += 1
                         if self.stats["sources.missing"] <= 20:
@@ -766,6 +827,7 @@ class Indexer:
                     src = found
                 if ext in H_EXT:
                     scanned_headers.add(src)
+                self.source_status(src, rec["info"]["name"], "scanned")
                 self.scan_source(rec, src)
         if self.stats["sources.missing"] > 20:
             self.warnings.append(f"另外還有 {self.stats['sources.missing'] - 20} 個原始檔找不到（見 unresolved 的 missing_source）")

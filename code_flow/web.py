@@ -20,9 +20,9 @@ import webbrowser
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from code_flow import platforms
+from code_flow import bootlog, platforms
 from code_flow.indexer import Indexer
-from code_flow.paths import ROOT, ToolError, data_dir, read_json
+from code_flow.paths import ROOT, ToolError, data_dir, pid_alive, read_json
 from code_flow.query import Flow
 from standalone_update import handle_update
 
@@ -39,6 +39,9 @@ STATIC_FILES = {
     "/tb-theme.js": ("tb-theme.js", "text/javascript"),
     "/tb-icons.js": ("tb-icons.js", "text/javascript"),
     "/tb-standalone-update.js": ("tb-standalone-update.js", "text/javascript"),
+    "/tb-kit.js": ("tb-kit.js", "text/javascript"),
+    "/tb-dirpicker.js": ("tb-dirpicker.js", "text/javascript"),
+    "/plat.js": ("plat.js", "text/javascript"),
     "/vendor/cytoscape.min.js": ("vendor/cytoscape.min.js", "text/javascript"),
     "/vendor/dagre.min.js": ("vendor/dagre.min.js", "text/javascript"),
     "/vendor/cytoscape-dagre.js": ("vendor/cytoscape-dagre.js", "text/javascript"),
@@ -57,33 +60,72 @@ def loopback_origins(port):
 
 
 class IndexJob:
-    """At most one index run at a time, in a background thread."""
+    """At most one index run at a time, in a background thread. Other processes (the CLI, a second window)
+    are kept out by the platform's index.lock (0.6.0)."""
 
     def __init__(self, data):
         self.data = data
         self.lock = threading.Lock()
         self.state = {"state": "idle"}
+        self.cancel = None
+        self.seq = 0
 
     def start(self, name):
         record = platforms.get(self.data, name)
+        lock = platforms.folder(self.data, name) / "index.lock"
+        try:
+            holder = json.loads(lock.read_text(encoding="utf-8") or "{}")
+        except (OSError, ValueError):
+            holder = {}
+        if holder.get("pid") and pid_alive(holder["pid"]):
+            raise HttpError(409, "JOB_BUSY", "這個平台正在建立索引（另一個 Code Flow 視窗或 CLI），請等它完成。")
         with self.lock:
             if self.state.get("state") == "running":
                 raise HttpError(409, "JOB_BUSY", "已經有索引工作在跑。")
-            self.state = {"state": "running", "platform": name, "stage": "", "message": "", "startedAt": time.time()}
-        threading.Thread(target=self.run, args=(record,), daemon=True).start()
-        return self.state
+            self.seq += 1
+            self.cancel = threading.Event()
+            self.state = {"state": "running", "id": self.seq, "platform": name, "stage": "", "message": "",
+                          "startedAt": time.time()}
+            state, cancel = self.state, self.cancel
+        threading.Thread(target=self.run, args=(record, state, cancel), daemon=True).start()
+        return dict(state)
 
-    def run(self, record):
+    def stop(self):
+        with self.lock:
+            if self.state.get("state") != "running" or self.cancel is None:
+                raise HttpError(409, "NO_JOB", "目前沒有在建立索引。")
+            self.cancel.set()
+            self.state["stopping"] = True
+            return dict(self.state)
+
+    def run(self, record, state, cancel):
         def progress(stage, message):
-            self.state.update(stage=stage, message=message)
+            state.update(stage=stage, message=message)
         try:
-            meta = Indexer(record, platforms.db_path(self.data, record["name"]), progress).run()
-            self.state.update(state="done", stats=meta["stats"], seconds=meta["seconds"])
+            meta = Indexer(record, platforms.db_path(self.data, record["name"]), progress, cancel=cancel).run()
+            state.update(state="done", stats=meta["stats"], seconds=meta["seconds"], finishedAt=time.time())
         except ToolError as exc:
-            self.state.update(state="failed", error={"code": exc.code, "message": str(exc), "detail": exc.detail})
+            final = "stopped" if exc.code == "CANCELLED" else "failed"
+            state.update(state=final, error={"code": exc.code, "message": str(exc), "detail": exc.detail},
+                         finishedAt=time.time())
         except Exception as exc:  # keep the server alive, report the failure
             traceback.print_exc(file=sys.stderr)
-            self.state.update(state="failed", error={"code": "INTERNAL", "message": str(exc)})
+            state.update(state="failed", error={"code": "INTERNAL", "message": str(exc)}, finishedAt=time.time())
+
+
+def int_arg(q, key, default=None, low=None, high=None):
+    """A whole-number query argument; anything else is a 400, not a 500 (0.6.0)."""
+    raw = q.get(key)
+    if raw in (None, ""):
+        return default
+    if not re.fullmatch(r"-?[0-9]{1,12}", str(raw).strip()):
+        raise HttpError(400, "INVALID_ARGUMENTS", f"{key} 必須是整數。")
+    value = int(raw)
+    if low is not None:
+        value = max(low, value)
+    if high is not None:
+        value = min(high, value)
+    return value
 
 
 class Api:
@@ -106,7 +148,7 @@ class Api:
                          "pid": os.getpid(), "port": self.server.server_port,
                          "uptimeSec": int(time.time() - self.started)}
         if method == "GET" and path == "/api/info":
-            return 200, {**self.manifest, "dataDir": str(self.data)}
+            return 200, {**self.manifest, "dataDir": str(self.data), "root": str(ROOT)}
         if method == "POST" and path == "/api/standalone-update":
             if self.server.managed:
                 if body.get("action") == "check":
@@ -124,8 +166,28 @@ class Api:
                                    dsc=body.get("dsc") or None, defines=body.get("defines") or None,
                                    image_report=body.get("imageReport") or None)
             return 200, {"ok": True, "platform": record}
+        if method == "POST" and path == "/api/platforms/remove":
+            name = body.get("name")
+            if body.get("confirm") is not True:
+                raise HttpError(400, "CONFIRM_REQUIRED", "刪除平台需要確認。")
+            if self.job.state.get("state") == "running" and self.job.state.get("platform") == name:
+                raise HttpError(409, "JOB_BUSY", "這個平台正在建立索引，先停止再刪除。")
+            platforms.remove(self.data, name)
+            return 200, {"ok": True, "removed": name}
+        if method == "POST" and path == "/api/bootlog":
+            name = body.get("platform")
+            if body.get("clear") is True:
+                platforms.get(self.data, name)
+                return 200, {"ok": True, **bootlog.clear_log(self.data, name)}
+            text = body.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise HttpError(400, "INVALID_ARGUMENTS", "需要 log 內容。")
+            label = body.get("name") if isinstance(body.get("name"), str) else ""
+            return 200, {"ok": True, **bootlog.import_log(self.data, name, text=text, label=label[:200])}
         if method == "POST" and path == "/api/index":
             return 200, {"ok": True, "job": self.job.start(body.get("platform"))}
+        if method == "POST" and path == "/api/index/stop":
+            return 200, {"ok": True, "job": self.job.stop()}
         if method == "GET" and path == "/api/job":
             return 200, {"ok": True, "job": self.job.state}
         flow = self.flow(q.get("platform") or (body or {}).get("platform"))
@@ -136,27 +198,28 @@ class Api:
 
     def flow_route(self, flow, method, path, q, body):
         if method == "GET" and path == "/api/children":
-            offset = int(q.get("offset") or 0)
+            offset = int_arg(q, "offset", 0, low=0)
             # limit 0 means "no limit"; still capped so one click can't freeze the browser.
-            limit = int(q.get("limit") or 50)
+            limit = int_arg(q, "limit", 50)
             limit = CHILD_CAP if limit <= 0 else min(limit, CHILD_CAP)
             return 200, {"ok": True, **flow.children(q.get("node", ""), limit, max(0, offset), fv=q.get("fv"))}
         if method == "GET" and path == "/api/dispatch":
             return 200, {"ok": True, **flow.dispatch_groups(q.get("node", ""))}
         if method == "GET" and path == "/api/relations":
-            limit = max(1, min(100, int(q.get("limit") or 30)))
-            offset = max(0, int(q.get("offset") or 0))
+            limit = int_arg(q, "limit", 30, low=1, high=100)
+            offset = int_arg(q, "offset", 0, low=0)
             return 200, {"ok": True, **flow.relations(q.get("node", ""), q.get("direction"), limit, offset)}
         if method == "GET" and path == "/api/boot-paths":
             return 200, {"ok": True, **flow.boot_paths(q.get("node", ""), q.get("phase", ""), q.get("guess") == "1")}
         if method == "GET" and path == "/api/node":
             return 200, {"ok": True, "node": flow.get_node(q.get("node", ""))}
         if method == "GET" and path == "/api/search":
-            return 200, {"ok": True, "results": flow.search(q.get("q", "")), "files": flow.search_files(q.get("q", ""))}
+            files = flow.search_files(q.get("q", ""))
+            return 200, {"ok": True, "results": flow.search(q.get("q", "")), "files": files, "fileNote": None if files else flow.file_note(q.get("q", ""))}
         if method == "GET" and path == "/api/code":
             return 200, {"ok": True, **flow.read_code(q.get("node") or None, q.get("file") or None,
-                                                      int(q["start"]) if q.get("start") else None,
-                                                      int(q["end"]) if q.get("end") else None)}
+                                                      int_arg(q, "start", None, low=1),
+                                                      int_arg(q, "end", None, low=1))}
         if method == "GET" and path == "/api/trace":
             return 200, {"ok": True, **flow.trace(q.get("from", ""), q.get("to", ""))}
         if method == "POST" and path == "/api/logmap":
@@ -172,7 +235,11 @@ class Api:
             target, line = flow.source_path(body.get("node") or None, body.get("file") or None, line)
             return 200, {"ok": True, **open_local(target, line, body.get("with"))}
         if method == "GET" and path == "/api/stats":
-            return 200, {"ok": True, "stats": flow.stats()}
+            stats = flow.stats()
+            info = platforms.index_info(flow.db_file)
+            stats["orderSource"] = info.get("orderSource", "")
+            stats["orderSources"] = info.get("orderSources", {})
+            return 200, {"ok": True, "stats": stats}
         raise HttpError(404, "NOT_FOUND", "沒有這個 API。")
 
 
@@ -318,7 +385,8 @@ class Handler(BaseHTTPRequestHandler):
         except HttpError as exc:
             self.send_json(exc.status, exc.response)
         except ToolError as exc:
-            status = 404 if exc.code.endswith("NOT_FOUND") or exc.code == "NOT_INDEXED" else 400
+            status = (404 if exc.code.endswith("NOT_FOUND") or exc.code == "NOT_INDEXED"
+                      else 409 if exc.code in ("JOB_BUSY", "CONFIRM_REQUIRED") else 400)
             self.send_json(status, {"ok": False, "error": {"code": exc.code, "message": str(exc),
                                                            "detail": exc.detail}})
         except (ConnectionError, TimeoutError):
@@ -332,20 +400,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def parent_alive(pid):
-    if os.name == "nt":
-        import ctypes
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return False
-        code = ctypes.c_ulong()
-        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return code.value == 259  # STILL_ACTIVE
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+    return pid_alive(pid)
 
 
 def watch_parent(server, pid):

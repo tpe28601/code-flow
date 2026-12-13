@@ -75,6 +75,77 @@ def write_json(path, value):
         tmp.unlink(missing_ok=True)
 
 
+def pid_alive(pid):
+    """True while process `pid` runs (used for stale lock files)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class IndexLock:
+    """One index run (or boot-log import) per platform across every process: the web server, the CLI and
+    a second Code Flow window all take `index.lock` in the platform folder (0.6.0). A lock left by a
+    process that is gone is taken over."""
+
+    def __init__(self, folder, what="index"):
+        self.path = Path(folder) / "index.lock"
+        self.what = what
+        self.held = False
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    info = json.loads(self.path.read_text(encoding="utf-8") or "{}")
+                except (OSError, ValueError):
+                    info = {}
+                if info.get("pid") and pid_alive(info["pid"]) and info["pid"] != os.getpid():
+                    raise ToolError("JOB_BUSY", "這個平台正在建立索引（另一個 Code Flow 視窗或 CLI），請等它完成。", 1,
+                                    pid=info["pid"], since=info.get("since"))
+                if info.get("pid") == os.getpid():
+                    raise ToolError("JOB_BUSY", "這個平台正在建立索引。", 1)
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({"pid": os.getpid(), "what": self.what, "since": time.strftime("%Y-%m-%d %H:%M:%S")}, stream)
+            self.held = True
+            return self
+        raise ToolError("JOB_BUSY", "無法取得索引鎖（index.lock）。", 1)
+
+    def __exit__(self, *exc):
+        if self.held:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            self.held = False
+
+
 def read_text(path):
     """Read a source file as text; EDK2 trees mix UTF-8, UTF-16 (.uni) and cp1252."""
     raw = Path(path).read_bytes()

@@ -34,6 +34,12 @@ def canon(word):
     return f"0x{num:x}"
 
 
+def like(text, start="%", end="%"):
+    """A LIKE pattern that matches `text` literally: `_` and `%` are common in C names and file names and
+    used to act as wildcards (`Timer_` found TimerDxe; 0.6.0). Use with `ESCAPE '\\'`."""
+    return start + re.sub(r"([\\%_])", r"\\\1", text) + end
+
+
 LOG_NEWLINE = re.compile(r"\r\n|\r|\n")
 
 
@@ -195,7 +201,7 @@ class Flow:
         ref = ref.strip()
         rows = self.conn.execute(
             "SELECT * FROM nodes WHERE kind IN ('module','library') AND (name=? COLLATE NOCASE OR id=? "
-            "OR attrs LIKE ? OR file LIKE ?)", (ref, ref, f'%"guid": "{ref.upper()}"%', f"%/{ref}")).fetchall()
+            "OR attrs LIKE ? ESCAPE '\\' OR file LIKE ? ESCAPE '\\')", (ref, ref, like(f'"guid": "{ref.upper()}"'), like("/" + ref, end=""))).fetchall()
         if not rows:
             raise ToolError("NODE_NOT_FOUND", f"這個平台的建置集沒有模組「{ref}」。")
         out = []
@@ -305,6 +311,19 @@ class Flow:
             result["truncated"] = False
         if not result["paths"] and dead_ends:
             result["partial"] = self._dead_end(start_id, dead_ends, depth_of, onward, include_guess)
+        elif not result["paths"]:
+            # Every node reached upward has a caller, yet none leads to a dispatched module: the callers
+            # form a closed loop (recursion, functions calling each other), or the search hit its limit.
+            far = max(depth_of, key=lambda nid: (depth_of[nid], nid))
+            ids, edges = self._chain(far, onward)
+            nodes = [self.brief(self.get_row(nid)) for nid in ids]
+            if result["truncated"]:
+                reason, code = "往上追到搜尋上限（12 層或 4000 個節點）還沒到派送點，可以從最遠的節點再往上查。", "search_limit"
+            else:
+                reason, code = ("往上找到的呼叫者彼此互相呼叫（遞迴或循環），沒有一條通到派送點；"
+                                "整個循環可能是經函式指標或註冊 API 進入的。"), "cycle"
+            result["partial"] = {"nodes": nodes, "edges": edges, "root": nodes[0], "reason": reason, "code": code,
+                                 "steps": len(edges)}
         return result
 
     def _chain(self, first, onward):
@@ -376,14 +395,17 @@ class Flow:
         unresolved = self.conn.execute("SELECT count(*) FROM unresolved WHERE name=?",
                                        (self.get_row(root)["name"],)).fetchone()[0]
         row = self.get_row(root)
+        # Codes that occur: guess_only, no_caller (functions), no_flow_caller (mostly Protocol / GUID starts),
+        # cycle and search_limit (see boot_paths). Every dispatched module has a dispatch row, so a module
+        # never ends a chain here.
         if guesses:
             reason, code = f"只有推測的呼叫者（{guesses} 個），勾「包含推測」再查。", "guess_only"
-        elif row["kind"] == "module":
-            reason, code = "這個模組沒有派送紀錄（可能不在映像裡，或由其他模組載入）。", "module_not_dispatched"
         elif not kinds:
-            reason, code = ("索引裡沒有任何地方呼叫或引用它" +
-                            (f"；有 {unresolved} 處同名呼叫沒解出來（經函式指標或變數），要看原始碼。" if unresolved
-                             else "，可能經函式指標呼叫，或沒有被用到。")), "no_caller"
+            # Not "nobody calls it": a function passed as an argument (event registration) or listed in a
+            # struct / array initializer, and some direct calls, leave no edge in the index (Round-14).
+            reason, code = ("索引沒有找到呼叫它的連線。把函式當引數傳給註冊 API、放在結構或陣列初始化裡、"
+                            "經函式指標呼叫，都不會產生呼叫連線；請到原始碼搜尋它的名字確認" +
+                            (f"（另有 {unresolved} 處同名呼叫沒有解出來）。" if unresolved else "。")), "no_caller"
         else:
             other = "、".join(sorted(kinds))
             reason, code = f"只有不算流程的關係（{other}），沿這些關係追不到派送點。", "no_flow_caller"
@@ -440,8 +462,8 @@ class Flow:
         if num is not None:
             rows = self.conn.execute("SELECT name, value, file, line FROM defines WHERE num=? LIMIT 20", (num,))
         elif re.fullmatch(r"\w{3,}", word):
-            rows = self.conn.execute("SELECT name, value, file, line FROM defines WHERE name LIKE ? LIMIT 20",
-                                     (f"%{word}%",))
+            rows = self.conn.execute("SELECT name, value, file, line FROM defines WHERE name LIKE ? ESCAPE '\\' LIMIT 20",
+                                     (like(word),))
         else:
             return []
         return [{"name": r["name"], "value": r["value"], "at": f"{r['file']}:{r['line']}"} for r in rows]
@@ -449,14 +471,14 @@ class Flow:
     def search_one(self, word):
         if canon(word):
             # Table rows end with their numbers in canonical form, one per space-separated token.
-            for row in self.conn.execute("SELECT DISTINCT node FROM strings WHERE text LIKE ? LIMIT 100",
-                                         (f"% {canon(word)} %",)):
+            for row in self.conn.execute("SELECT DISTINCT node FROM strings WHERE text LIKE ? ESCAPE '\\' LIMIT 100",
+                                         (like(f" {canon(word)} "),)):
                 yield row["node"], "string"
-        like = f"%{word}%"
+        pattern = like(word)
         for row in self.conn.execute(
-                "SELECT id FROM nodes WHERE name LIKE ? AND kind NOT IN ('phase') LIMIT 100", (like,)):
+                "SELECT id FROM nodes WHERE name LIKE ? ESCAPE '\\' AND kind NOT IN ('phase') LIMIT 100", (pattern,)):
             yield row["id"], "name"
-        for row in self.conn.execute("SELECT DISTINCT node FROM strings WHERE text LIKE ? LIMIT 100", (like,)):
+        for row in self.conn.execute("SELECT DISTINCT node FROM strings WHERE text LIKE ? ESCAPE '\\' LIMIT 100", (pattern,)):
             yield row["node"], "string"
 
     def position(self, row):
@@ -485,6 +507,8 @@ class Flow:
         path = (self.repo / file).resolve()
         if self.repo.resolve() not in path.parents:
             raise ToolError("NOT_IN_BUILD_SET", "只能讀 repo 內的檔案。")
+        if not path.is_file():
+            raise ToolError("SOURCE_MISSING", f"{file} 已經不在 repo 裡（索引建立後被刪除或搬走），請重建索引。")
         lines = read_text(path).splitlines()
         return {"file": file, "start": start, "end": min(end, len(lines)),
                 "lines": [f"{n:>5}  {lines[n - 1]}" for n in range(start, min(end, len(lines)) + 1)]}
@@ -721,13 +745,13 @@ class Flow:
         if len(q) < 2:
             return []
         rows = self.conn.execute(
-            "SELECT * FROM nodes WHERE name LIKE ? AND kind != 'phase' "
-            "ORDER BY (name = ? COLLATE NOCASE) DESC, length(name) LIMIT ?", (f"%{q}%", q, limit)).fetchall()
+            "SELECT * FROM nodes WHERE name LIKE ? ESCAPE '\\' AND kind != 'phase' "
+            "ORDER BY (name = ? COLLATE NOCASE) DESC, length(name) LIMIT ?", (like(q), q, limit)).fetchall()
         out = [self.brief(r) for r in rows]
         if len(out) < limit:
             for r in self.conn.execute(
-                    "SELECT s.node, s.line, s.text FROM strings s WHERE s.text LIKE ? LIMIT ?",
-                    (f"%{q}%", limit - len(out))):
+                    "SELECT s.node, s.line, s.text FROM strings s WHERE s.text LIKE ? ESCAPE '\\' LIMIT ?",
+                    (like(q), limit - len(out))):
                 out.append({**self.brief(self.get_row(r["node"])), "string": f"L{r['line']}: {r['text']}"})
         return out
 
@@ -742,8 +766,8 @@ class Flow:
         by_path = "/" in q
         files = {}
         for row in self.conn.execute(
-                "SELECT file, count(*) AS n FROM nodes WHERE file LIKE ? AND kind IN ('function', 'table') "
-                "GROUP BY file", (f"%{q}%",)):
+                "SELECT file, count(*) AS n FROM nodes WHERE file LIKE ? ESCAPE '\\' AND kind IN ('function', 'table') "
+                "GROUP BY file", (like(q),)):
             base = row["file"].rsplit("/", 1)[-1]
             if not by_path and low not in base.lower():
                 continue
@@ -761,6 +785,56 @@ class Flow:
                         "items": [self.brief(r) for r in rows]})
         return out
 
+    INDEXED_EXT = (".c", ".cpp", ".h", ".nasm", ".asm", ".s")
+    SOURCE_STATUS = {
+        "scanned": "有掃描，但檔案裡沒有函式或資料表：可能只有 #define、宣告或常數，或函式都被這個平台不成立的 #if 剪掉。",
+        "not_in_image": "所屬模組（{module}）有建置，但不在映像裡，所以不列入索引。",
+        "other_toolchain": "INF 標明這個檔案只給其他工具鏈編譯（{module}）。",
+        "missing": "INF（{module}）列了這個檔案，但 repo 裡找不到。",
+        "type_not_indexed": "{ext} 這類檔案不進索引（只讀 .c、.cpp、.h、.nasm、.asm、.s）。",
+    }
+
+    def file_note(self, q):
+        """Why a file search found nothing (Round-14 #3): too short, a type the indexer does not read, or
+        what happened to the file when the index was built."""
+        q = (q or "").strip().replace("\\", "/")
+        if len(q) < 2:
+            return {"code": "too_short", "reason": "請至少輸入 2 個字元。"}
+        low = q.lower()
+        base = low.rsplit("/", 1)[-1]
+        ext = "." + base.rsplit(".", 1)[1] if "." in base else ""
+        looks_like_file = bool(ext) or "/" in q
+        has_table = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone()
+        if has_table:
+            column = "file" if "/" in q else "lower(replace(file, rtrim(file, replace(file, '/', '')), ''))"
+            rows = self.conn.execute(
+                f"SELECT file, module, status FROM sources WHERE {column} LIKE ? ESCAPE '\\' LIMIT 200", (like(low),)).fetchall()
+            def short(r):
+                name = r["file"].lower().rsplit("/", 1)[-1]
+                return name, name.rsplit(".", 1)[0]
+            exact = [r for r in rows if base in short(r)] or rows
+            if exact:
+                order = ["scanned", "not_in_image", "other_toolchain", "missing", "type_not_indexed"]
+                best = min(exact, key=lambda r: order.index(r["status"]) if r["status"] in order else 99)
+                name = best["file"].rsplit("/", 1)[-1]
+                text = self.SOURCE_STATUS.get(best["status"], best["status"]).format(
+                    module=best["module"], ext="." + name.rsplit(".", 1)[-1] if "." in name else name)
+                return {"code": best["status"], "file": best["file"], "reason": f"{name}：{text}"}
+        if ext and ext not in self.INDEXED_EXT:
+            return {"code": "type_not_indexed", "reason": self.SOURCE_STATUS["type_not_indexed"].format(ext=ext)}
+        if not looks_like_file:
+            return None
+        if not has_table:
+            return {"code": "unknown", "reason": "索引裡沒有這個檔案：可能這個平台沒有編它、它只有 #define／常數，"
+                                                   "或函式都被 #if 剪掉。重建索引後可以看到確切原因。"}
+        return {"code": "not_in_build", "reason": "這個平台的建置清單裡沒有這個檔案（可能是其他平台或其他副本的檔案）。"}
+
+    def find_files(self, q):
+        """Source files matching `q` with their functions, or why there are none (CLI / MCP form)."""
+        files = self.search_files(q)
+        return {"files": files, "note": None if files else self.file_note(q)}
+
     def map_log(self, text, limit=None, compact=False, first=1, state=None):
         """Which function printed each line of a DEBUG serial log (see logmap.py).
 
@@ -775,6 +849,7 @@ class Flow:
             lines.pop()
         matcher = logmap.matcher_for(self.conn, self.db_file)
         mapped, state = logmap.map_lines(matcher, lines, first, state if isinstance(state, dict) else None)
+        limited = bool(limit) and len(mapped) > limit
         if limit:
             mapped = mapped[:limit]
         ids = {item["id"] for item in mapped}
@@ -790,6 +865,8 @@ class Flow:
             counts[item["kind"]] = counts.get(item["kind"], 0) + 1
         result = {"total": len(lines), "matched": len(mapped), "counts": counts,
                   "truncated": len(lines) > logmap.MAX_LINES, "state": state}
+        if limited:
+            result["limited"] = limit     # more lines matched than `limit`; only the first are listed
 
         def site(nid, line):
             at = nodes.get(nid, {}).get("at")

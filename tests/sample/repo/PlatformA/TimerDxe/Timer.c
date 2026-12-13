@@ -47,3 +47,23 @@ TimerLateCallback (
 
   gBS->LocateProtocol (&gSampleIoProtocolGuid, NULL, (VOID **)&Io);
 }
+
+VOID TimerPingB (UINTN Count);
+
+VOID
+TimerPingA (
+  UINTN  Count
+  )
+{
+  if (Count > 0) {
+    TimerPingB (Count - 1);
+  }
+}
+
+VOID
+TimerPingB (
+  UINTN  Count
+  )
+{
+  TimerPingA (Count);
+}

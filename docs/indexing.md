@@ -22,7 +22,7 @@
 ## 開機 log 進階用法
 
 - **時間順序。** `import-bootlog` 從 DEBUG 序列埠 log 的驅動程式載入記錄匯入實際派送順序。逐行對照會用索引裡的 DEBUG 字串比對函式，格式參數（如 `%a`、`%x`）視為萬用字元。相同的文字若在多個位置出現，會參考當時載入的模組與 log 中的函式名稱，並列出候選。沒有輸出訊息的位置只能追到最後一筆命中。
-- **開機分段。** DXE 驅動程式載入後再次出現 `Loading PEIM at` 時，會開始新的開機段落。`analyze-log` 的 `boots` 會列出各段落的行範圍、冷／暖開機判定、PEIM／DXE 數量、首尾驅動程式，以及與載入最多的一段相比缺少哪些驅動程式。重複出現的 ASSERT 記在 `recurringAsserts`，各筆異常也會標記段落編號。
+- **開機分段。** DXE 驅動程式載入後再次出現 `Loading PEIM at`，或同一個 PEIM 在同一段裡又載入一次（還在 PEI 就重開）時，會開始新的開機段落；網頁和 CLI 用同一個規則。`analyze-log` 的 `boots` 會列出各段落的行範圍、冷／暖開機判定、PEIM／DXE 數量、首尾驅動程式，以及與載入最多的一段相比缺少哪些驅動程式。重複出現的 ASSERT 記在 `recurringAsserts`，各筆異常也會標記段落編號。
 - **行號與大小。** CRLF、LF 和單獨的 CR 都算換行。Web 介面最多開啟 256 MB 的 log，並分段比對。大量資料適合用 CLI 的 `analyze-log` 或 MCP 的 `analyze_log` 回傳摘要。摘要包含最後命中的模組與函式、ASSERT、疑似錯誤與結尾行。
 
 | `analyze-log` 選項 | 用途 |
@@ -80,7 +80,7 @@
 | `flow-<時間>.db`、`current.txt` | 每次建索引產生新的 SQLite 資料庫，`current.txt` 指向目前版本。 |
 | `bootlog.json` | 已匯入的開機派送順序。 |
 
-重建索引時，既有讀取仍可使用舊版。預設保留最新兩份資料庫，還在使用的舊檔會等釋放後再清理。可用 `index --keep N` 或 `platform.json` 的 `limits.keep_dbs` 調整份數。若發布索引時 `current.txt` 被占用且留下已完成的 `flow.db.tmp`，可稍後執行 `index --platform <名稱> --finish`。
+重建索引時，既有讀取仍可使用舊版。預設保留最新兩份資料庫，還在使用的舊檔會等釋放後再清理。可用 `index --keep N` 或 `platform.json` 的 `limits.keep_dbs` 調整份數。若發布索引時 `current.txt` 被占用且留下已完成的 `flow*.db.tmp`，可稍後執行 `index --platform <名稱> --finish`。同一個平台同時只能有一個建索引或匯入開機 log 的工作（網頁、CLI 共用平台資料夾裡的 `index.lock`），另一個會收到 `JOB_BUSY`；網頁的建索引可以中途停止，原本的索引不會變。
 
 `platform.json` 的 `limits.max_db_mb` 預設為 2048 MB，超過時會回報索引停在哪個階段。`limits.max_edges_per_name` 預設為 5，同名候選太多時會列入未解析項目。
 

@@ -1,7 +1,8 @@
 """Split a serial log that holds several boots, and count what each boot did.
 
 One EDK2 boot goes PEI -> DXE and never back: a PEIM dispatched (`Loading PEIM at ...`) after a DXE driver
-was (`Loading driver at ...`) starts a new boot. Both lines come from the EDK2 core, so this works on any
+was (`Loading driver at ...`) starts a new boot, and so does a PEIM loaded a second time in the same boot
+(a reset before DXE: a board that keeps rebooting in PEI). Both lines come from the EDK2 core, so this works on any
 platform; counting gaps between lines or a platform banner does not (memory training can print tens of
 thousands of lines inside one PEI phase, and a banner may sit before the captured part).
 """
@@ -36,7 +37,8 @@ def split_boots(lines, marker=None, problem=None, ignore=None):
     def start(n):
         nonlocal cur, seen_dxe
         cur = {"seq": len(boots) + 1, "lineStart": n, "lineEnd": n, "type": "warm", "peims": 0,
-               "driverOrder": [], "driverLines": [], "asserts": [], "problems": [], "markers": []}
+               "driverOrder": [], "driverLines": [], "asserts": [], "problems": [], "markers": [],
+               "peimNames": set()}
         boots.append(cur)
         seen_dxe = False
 
@@ -46,8 +48,14 @@ def split_boots(lines, marker=None, problem=None, ignore=None):
             sessions.append(n)
             continue
         if "Loading PEIM" in line and PEIM.search(line):
-            if cur is None or seen_dxe:
+            m = PEIM_NAME.search(line)
+            name = m[1].lower() if m else ""
+            # A PEIM after DXE drivers, or the same PEIM a second time (a reset while still in PEI, 0.6.0),
+            # starts a new boot.
+            if cur is None or seen_dxe or (name and name in cur["peimNames"]):
                 start(n)
+            if name:
+                cur["peimNames"].add(name)
             cur["peims"] += 1
             continue
         if "Loading driver" in line:
@@ -77,6 +85,7 @@ def split_boots(lines, marker=None, problem=None, ignore=None):
         b["lastDrivers"] = order[-3:]
         b["lastDriverLine"] = b["driverLines"][-1] if b["driverLines"] else None
         del b["driverLines"]
+        del b["peimNames"]
         if not marker_re:
             del b["markers"]
     # Same ASSERT in how many boots: "every boot" vs "once" is the first thing a failure report needs.

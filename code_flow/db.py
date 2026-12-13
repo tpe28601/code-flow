@@ -1,6 +1,7 @@
 """SQLite schema and connection helpers."""
 
 import json
+from pathlib import Path
 import sqlite3
 
 from code_flow.paths import ToolError
@@ -18,6 +19,7 @@ CREATE TABLE copies(module TEXT PRIMARY KEY, inf_name TEXT, other_count INT);
 CREATE TABLE unresolved(file TEXT, line INT, name TEXT, reason TEXT);
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE defines(name TEXT, value TEXT, num INT, file TEXT, line INT);
+CREATE TABLE sources(file TEXT, module TEXT, status TEXT);
 """
 INDEXES = """
 CREATE INDEX edges_src ON edges(src, kind);
@@ -27,6 +29,7 @@ CREATE INDEX nodes_module ON nodes(module, kind);
 CREATE INDEX strings_node ON strings(node);
 CREATE INDEX defines_name ON defines(name);
 CREATE INDEX defines_num ON defines(num);
+CREATE INDEX sources_file ON sources(file);
 """
 
 
@@ -68,7 +71,8 @@ def finalize(conn):
 def open_ro(path):
     if not path.exists():
         raise ToolError("NOT_INDEXED", "這個平台還沒建立索引，請先執行 index。", 1)
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+    # as_uri() escapes `#`, `?` and `%` in folder names; an f-string URI opened the wrong file (0.6.0).
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 

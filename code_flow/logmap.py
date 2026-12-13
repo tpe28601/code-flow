@@ -202,6 +202,10 @@ def map_lines(matcher, lines, first=1, state=None):
     state = state or {}
     out, module, phase = [], state.get("module", ""), state.get("phase", "")
     seen = set(state.get("seen") or ())
+    # The boot this line belongs to: a PEIM after a DXE driver, or one loaded twice, is a new boot, and the
+    # running module of the last boot must not decide the next boot's early lines (0.6.0).
+    in_dxe = bool(state.get("dxe"))
+    peims = set(state.get("peims") or ())
     memo = {}
     for number, raw in enumerate(lines, first):
         if number - first >= MAX_LINES:
@@ -218,6 +222,13 @@ def map_lines(matcher, lines, first=1, state=None):
         load = "loading" in text.lower() and (bootlog.NAME.search(text) or bootlog.GUID.search(text))
         if load:
             word = load[1].lower()
+            if word == "peim":
+                key = load[2].lower()
+                if in_dxe or key in peims:
+                    module, phase, seen, peims, in_dxe = "", "PEI", set(), set(), False
+                peims.add(key)
+            elif word == "driver":
+                in_dxe = True
             mid = matcher.module_for(load[2], "PEI" if word == "peim" else "SMM" if "mm" in word else "DXE", seen)
             if mid:
                 seen.add(mid)
@@ -251,4 +262,4 @@ def map_lines(matcher, lines, first=1, state=None):
             else:
                 item["sure"] = True
             out.append(item)
-    return out, {"module": module, "phase": phase, "seen": sorted(seen)}
+    return out, {"module": module, "phase": phase, "seen": sorted(seen), "dxe": in_dxe, "peims": sorted(peims)}

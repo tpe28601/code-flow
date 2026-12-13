@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from collections import defaultdict
 import unittest
 from unittest import mock
@@ -141,6 +142,20 @@ class ImageReportTests(unittest.TestCase):
         # Without a report the FDF still decides, and TimerDxe stays.
         meta, rows = self.index(None)
         self.assertIn(("DXEFV", "fdf", "TimerDxe"), rows)
+
+    def test_image_files_no_module_claims_are_counted_by_kind(self):
+        def fv(name, parent, *files):
+            return {"name": name, "parent": parent, "files": len(files),
+                    "fileList": [{"guid": g.lower(), "name": n, "size": 1} for g, n in files]}
+        cpu = ("1A1E4886-9517-440e-9FDE-3BE44CEE2136", "CpuDxe")
+        report = {"schema": 1, "fds": [{"name": "PLATFORMA", "fvs": [
+            fv("FVPRE", "", ("00000000-2222-4B2C-9D51-0123456789AB", "PlatPei"),
+               ("11111111-2222-3333-4444-555555555555", "FVMAIN")),
+            fv("FVMAIN", "FVPRE", cpu, cpu, ("99999999-8888-7777-6666-555555555555", "Logo"))]}]}
+        meta, _ = self.index(report)
+        stats = meta["stats"]
+        self.assertEqual((stats["image.nested_fvs"], stats["image.duplicate_copies"], stats["image.prebuilt_ffs"]),
+                         (1, 1, 1))
 
 
 class ScannerTests(unittest.TestCase):
@@ -1605,6 +1620,159 @@ class BootlogTests(Base):
             flow.close()
 
 
+class Release060Tests(Base):
+    """0.6.0 review fixes."""
+
+    def test_reset_in_pei_starts_a_new_boot(self):
+        from code_flow import boots
+        lines = []
+        for _ in range(3):
+            lines += ["Loading PEIM at 0x1 EntryPoint=0x2 PcdPeim.efi", "Loading PEIM at 0x1 EntryPoint=0x2 MemInit.efi",
+                      "hang"]
+        self.assertEqual(boots.split_boots(lines)["count"], 3)
+
+    def test_log_context_resets_at_a_new_boot(self):
+        text = (SAMPLE / "bootlog.txt").read_text(encoding="utf-8")
+        result = self.flow.map_log(text + text, compact=True)
+        loads = [line for line in result["lines"] if line["kind"] == "load"]
+        self.assertEqual(len(loads), 6)
+        state = result["state"]
+        self.assertTrue(state["dxe"])
+        # The second boot's DXE drivers resolve exactly like the first boot's.
+        names = [result["nodes"][line["id"]]["name"] for line in loads]
+        self.assertEqual(names[:3], names[3:])
+        _, state = __import__("code_flow.logmap", fromlist=["x"]).map_lines(
+            __import__("code_flow.logmap", fromlist=["x"]).matcher_for(self.flow.conn, self.flow.db_file),
+            ["Loading PEIM at 0x00000FF0000 EntryPoint=0x00000FF0100 PlatPei.efi"], 1, state)
+        self.assertFalse(state["dxe"])
+        self.assertEqual(len(state["seen"]), 1)
+
+    def test_search_treats_underscore_literally(self):
+        self.assertFalse([r for r in self.flow.search("Timer_") if r["name"] == "TimerDxe"])
+        self.assertTrue(self.flow.search("TimerDxe"))
+        self.assertFalse(self.flow.search_files("Timer_c"))
+
+    def test_bootlog_keeps_unlogged_modules_in_their_phase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, repo = Path(tmp) / "data", make_repo(Path(tmp))
+            platforms.add(data, "P", repo, "_build/PlatformA/DEBUG_SAMPLE", "PlatformA/PlatformA.fdf",
+                          packages_path="Override")
+            Indexer(platforms.get(data, "P"), platforms.db_path(data, "P")).run()
+            before = platforms.db_path(data, "P")
+            result = bootlog.import_log(data, "P", text="Loading driver at 0x1 EntryPoint=0x2 CpuDxe.efi\n", label="x.log")
+            self.assertEqual(result["matched"], 1)
+            after = platforms.db_path(data, "P")
+            self.assertNotEqual(before, after)        # a new file, the open one is not rewritten
+            flow = Flow(data, "P")
+            try:
+                rows = flow.conn.execute("SELECT phase FROM dispatch ORDER BY seq").fetchall()
+                phases = [r["phase"] for r in rows]
+                self.assertEqual(phases, sorted(phases, key=["SEC", "PEI", "DXE", "SMM", "BDS"].index))
+                self.assertEqual([n["name"] for n in flow.children("phase:DXE")["nodes"]], ["CpuDxe", "TimerDxe"])
+            finally:
+                flow.close()
+            row = platforms.list_all(data)[0]
+            self.assertEqual((row["bootlog"]["modules"], row["bootlog"]["name"]), (1, "x.log"))
+            self.assertEqual(row["index"]["orderSource"], "bootlog")
+
+    def test_index_lock_keeps_a_second_run_out(self):
+        from code_flow.paths import IndexLock
+        folder = platforms.folder(self.data, "PlatformA")
+        with IndexLock(folder):
+            with self.assertRaises(ToolError) as caught:
+                Indexer(platforms.get(self.data, "PlatformA"), platforms.db_path(self.data, "PlatformA")).run()
+            self.assertEqual(caught.exception.code, "JOB_BUSY")
+        # A lock left by a process that is gone is taken over.
+        (folder / "index.lock").write_text(json.dumps({"pid": 999999999}), encoding="utf-8")
+        with IndexLock(folder):
+            pass
+        self.assertFalse((folder / "index.lock").exists())
+
+    def test_cancel_stops_the_run_and_keeps_the_index(self):
+        import threading
+        before = platforms.db_path(self.data, "PlatformA")
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(ToolError) as caught:
+            Indexer(platforms.get(self.data, "PlatformA"), before, cancel=stop).run()
+        self.assertEqual(caught.exception.code, "CANCELLED")
+        self.assertEqual(platforms.db_path(self.data, "PlatformA"), before)
+        self.assertFalse(list(platforms.folder(self.data, "PlatformA").glob("*.tmp")))
+
+    def test_git_head_reads_packed_refs_and_worktrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "r"
+            (repo / ".git").mkdir(parents=True)
+            (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+            (repo / ".git" / "packed-refs").write_text("# pack-refs\n" + "a" * 40 + " refs/heads/main\n")
+            self.assertEqual(platforms.git_head(repo), "a" * 12)
+            wt = Path(tmp) / "wt"
+            gd = repo / ".git" / "worktrees" / "wt"
+            gd.mkdir(parents=True)
+            (gd / "HEAD").write_text("ref: refs/heads/main\n")
+            (gd / "commondir").write_text("../..\n")
+            wt.mkdir()
+            (wt / ".git").write_text(f"gitdir: {gd}\n")
+            self.assertEqual(platforms.git_head(wt), "a" * 12)
+
+    def test_list_survives_a_broken_platform_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "platforms" / "Bad").mkdir(parents=True)
+            (data / "platforms" / "Bad" / "platform.json").write_text("{oops")
+            rows = platforms.list_all(data)
+            self.assertEqual((rows[0]["name"], rows[0]["error"]["code"]), ("Bad", "INVALID_JSON"))
+
+    def test_list_reports_index_details(self):
+        row = [r for r in platforms.list_all(self.data) if r["name"] == "PlatformA"][0]
+        self.assertTrue(row["index"]["createdAt"])
+        self.assertGreater(row["index"]["counts"]["functions"], 0)
+        self.assertIn(row["index"]["orderSource"], platforms.ORDER_SOURCES)
+
+    def test_add_again_asks_for_confirmation_in_plain_words(self):
+        record = platforms.get(self.data, "PlatformA")
+        with self.assertRaises(ToolError) as caught:
+            platforms.add(self.data, "PlatformA", record["repo"], record["buildDir"])
+        self.assertEqual(caught.exception.code, "CONFIRM_REQUIRED")
+        self.assertIn("覆蓋", str(caught.exception))
+
+    def test_mcp_list_platforms_has_index_details(self):
+        server = mcp_server.Server(self.data)
+        rows = server.call("list_platforms", {})
+        row = [r for r in rows if r["name"] == "PlatformA"][0]
+        self.assertIn("createdAt", row)
+        self.assertIn("stale", row)
+
+    def test_open_ro_handles_special_characters_in_the_path(self):
+        from code_flow import db
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "a#b?c%d"
+            folder.mkdir()
+            target = folder / "x.db"
+            shutil.copyfile(platforms.db_path(self.data, "PlatformA"), target)
+            conn = db.open_ro(target)
+            try:
+                self.assertTrue(conn.execute("SELECT count(*) FROM nodes").fetchone()[0])
+            finally:
+                conn.close()
+
+    def test_read_code_reports_a_deleted_file(self):
+        flow = Flow(self.data, "PlatformA")
+        try:
+            row = flow.conn.execute("SELECT file FROM nodes WHERE kind='function' LIMIT 1").fetchone()
+            path = Path(flow.platform["repo"]) / row["file"]
+            saved = path.read_bytes()
+            path.unlink()
+            try:
+                with self.assertRaises(ToolError) as caught:
+                    flow.read_code(file=row["file"])
+                self.assertEqual(caught.exception.code, "SOURCE_MISSING")
+            finally:
+                path.write_bytes(saved)
+        finally:
+            flow.close()
+
+
 class McpTests(Base):
     def test_initialize_list_and_call(self):
         server = mcp_server.Server(self.data)
@@ -1618,6 +1786,10 @@ class McpTests(Base):
         self.assertIn("TimerDriverInitialize", out["content"][0]["text"])
         mapped = call("tools/call", {"name": "map_log", "arguments": {"log": "CpuDxe ReadyToBoot callback\n"}})
         self.assertIn("OnReadyToBoot", mapped["content"][0]["text"])
+        route = json.loads(call("tools/call", {"name": "boot_paths", "arguments": {"node": "SampleLibInner"}})["content"][0]["text"])
+        self.assertEqual(route["paths"][0]["nodes"][-1]["name"], "SampleLibInner")
+        found = json.loads(call("tools/call", {"name": "search_files", "arguments": {"q": "TimerStrings.uni"}})["content"][0]["text"])
+        self.assertEqual((found["files"], found["note"]["code"]), ([], "type_not_indexed"))
         bad = call("tools/call", {"name": "callers", "arguments": {"node": "NoSuchFunction"}})
         self.assertTrue(bad["isError"])
 
@@ -1669,6 +1841,30 @@ class WebTests(Base):
         self.assertEqual((len(data["nodes"]), data["more"]), (1, True))
         status, data = self.request("GET", "/api/children?platform=PlatformA&node=phase:DXE&limit=0")  # no limit
         self.assertEqual((len(data["nodes"]), data["more"]), (2, False))
+
+    def test_bad_numbers_are_400(self):
+        status, data = self.request("GET", "/api/children?platform=PlatformA&node=phase:DXE&offset=abc")
+        self.assertEqual((status, data["error"]["code"]), (400, "INVALID_ARGUMENTS"))
+
+    def test_remove_platform_and_stop_without_job(self):
+        headers = {"Content-Type": "application/json", "X-Toolbox-Request": "1"}
+        record = platforms.get(self.data, "PlatformA")
+        body = json.dumps({"name": "Temp", "repo": record["repo"], "buildDir": record["buildDir"]}).encode()
+        status, data = self.request("POST", "/api/platforms", body, headers)
+        self.assertEqual(status, 200)
+        status, data = self.request("POST", "/api/platforms", body, headers)
+        self.assertEqual((status, data["error"]["code"]), (409, "CONFIRM_REQUIRED"))
+        status, data = self.request("POST", "/api/platforms/remove", json.dumps({"name": "Temp"}).encode(), headers)
+        self.assertEqual(status, 400)
+        status, data = self.request("POST", "/api/platforms/remove",
+                                    json.dumps({"name": "Temp", "confirm": True}).encode(), headers)
+        self.assertEqual((status, data["removed"]), (200, "Temp"))
+        status, data = self.request("POST", "/api/index/stop", b"{}", headers)
+        self.assertEqual(status, 409)
+
+    def test_stats_has_order_source(self):
+        status, data = self.request("GET", "/api/stats?platform=PlatformA")
+        self.assertIn(data["stats"]["orderSource"], platforms.ORDER_SOURCES)
 
     def test_stats_reports_phase_sizes_for_overview(self):
         status, data = self.request("GET", "/api/stats?platform=PlatformA")
@@ -1871,8 +2067,10 @@ class WebTests(Base):
         self.assertEqual(data["paths"], [])
         partial = data["partial"]
         self.assertEqual(partial["nodes"][-1]["name"], "LevelTwo")
-        self.assertIn(partial["code"], ("no_caller", "guess_only", "no_flow_caller", "module_not_dispatched"))
-        self.assertTrue(partial["reason"])
+        self.assertEqual(partial["code"], "no_caller")
+        # Round-14: not "nothing calls it" (arguments, initializer lists and some calls leave no edge).
+        self.assertNotIn("沒有任何地方", partial["reason"])
+        self.assertIn("原始碼", partial["reason"])
         self.assertEqual(len(partial["edges"]), partial["steps"])
         status, data = self.request("GET", "/api/boot-paths?platform=PlatformA&node=SampleLibInner")
         self.assertIsNone(data["partial"])
@@ -1889,6 +2087,36 @@ class WebTests(Base):
         self.assertEqual((last["src"], last["dst"]), (route["nodes"][-1]["id"], route["nodes"][-2]["id"]))
         status, data = self.request("GET", "/api/boot-paths?platform=PlatformA&node=SampleLibInner&phase=DXE")
         self.assertEqual(data["via"], "")
+
+    def test_boot_paths_explain_a_closed_loop_of_callers(self):
+        status, data = self.request("GET", "/api/boot-paths?platform=PlatformA&node=TimerPingA")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["paths"], [])
+        self.assertEqual(data["partial"]["code"], "cycle")
+        self.assertEqual(data["partial"]["nodes"][-1]["name"], "TimerPingA")
+        self.assertIn("互相呼叫", data["partial"]["reason"])
+
+    def test_file_search_says_why_nothing_was_found(self):
+        def note(q):
+            status, data = self.request("GET", "/api/search?platform=PlatformA&q=" + urllib.parse.quote(q))
+            self.assertEqual(status, 200)
+            self.assertEqual(data["files"], [])
+            return data["fileNote"]
+        self.assertEqual(note("T")["code"], "too_short")
+        self.assertEqual(note("TimerTable.c")["code"], "scanned")
+        self.assertEqual(note("TimerStrings.uni")["code"], "type_not_indexed")
+        self.assertEqual(note("TimerMissing.c")["code"], "missing")
+        self.assertEqual(note("Dsdt.asl")["code"], "type_not_indexed")
+        self.assertEqual(note("NoSuchFile.c")["code"], "not_in_build")
+        self.assertIn("TimerDxe", note("TimerMissing.c")["reason"])
+        # A plain word that finds functions is not a file question.
+        status, data = self.request("GET", "/api/search?platform=PlatformA&q=InitializeCpu")
+        self.assertIsNone(data["fileNote"])
+
+    def test_index_records_file_types_and_source_status(self):
+        stats = self.meta["stats"]
+        self.assertGreater(stats.get("scan.file_types.scanned.c", 0), 0)
+        self.assertEqual(stats.get("scan.file_types.skipped.uni"), 1)
 
     def test_search_lists_source_files_with_their_functions(self):
         status, data = self.request("GET", "/api/search?platform=PlatformA&q=CpuMemory")

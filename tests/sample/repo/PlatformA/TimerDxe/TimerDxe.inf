@@ -6,6 +6,9 @@
   ENTRY_POINT    = TimerDriverInitialize
 [Sources]
   Timer.c
+  TimerTable.c
+  TimerStrings.uni
+  TimerMissing.c
 [Packages]
   MdePkg/MdePkg.dec
 [Protocols]

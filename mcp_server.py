@@ -33,7 +33,9 @@ def tool(description, properties=None, required=()):
 
 
 TOOLS = {
-    "list_platforms": tool("List indexed BIOS platforms, when each was indexed, and the git HEAD it came from."),
+    "list_platforms": tool("List BIOS platforms: whether each is indexed, when (createdAt), the git HEAD the index "
+                           "came from and the repo's HEAD now (stale=true / behind=N commits: the index is older than "
+                           "the code, results may be out of date), and where the boot order came from."),
     "find_entry": tool(
         "START HERE for an issue ticket. Search the platform's BUILT code only (function/module/GUID/PCD names "
         "debug strings, and rows of data tables such as property maps, policy and default-value tables) by keywords "
@@ -65,11 +67,25 @@ TOOLS = {
                       "build set can be read.",
                       {"node": TEXT, "file": TEXT, "start": integer(1, 10**7), "end": integer(1, 10**7)}),
     "index_stats": tool("Counts of nodes/edges, unresolved items and warnings of the last index run."),
+    "boot_paths": tool(
+        "How the boot reaches this node: the shortest indexed route from a phase (SEC/PEI/DXE/SMM/BDS dispatch) "
+        "to the function/table/protocol, one per phase. With no route, `partial` gives the longest chain found, "
+        "the node where it stops and why (code no_caller / guess_only / no_flow_caller / cycle / search_limit). "
+        "via='locates' means nothing calls it and the route goes through whoever installs a protocol/PPI it "
+        "locates (an inferred route).",
+        {**NODE, "phase": {**TEXT, "description": "SEC, PEI, DXE, SMM or BDS; omit for all"},
+         "guess": integer(0, 1)}, ["node"]),
+    "search_files": tool(
+        "Source files of the build set whose name (or path, with a /) contains the text, each with the functions "
+        "and tables defined in it. With no match, `note` says why: a type the index does not read (.asl, .vfr, "
+        ".uni…), a file the platform does not build, a file with no functions (#if pruned / only #define), "
+        "missing from the repo, or the module is not in the image.",
+        {"q": {**TEXT, "description": "File name, part of it, or a path containing /"}}, ["q"]),
     "map_log": tool(
         "Paste lines of a BIOS DEBUG/serial log -> which function (file:line) printed each line, which module was "
         "loading (`Loading driver X.efi`) and where ASSERTs point. Use it to find where a failing boot stopped: "
         "map the last lines before the hang/ASSERT, then use callees/trace/read_code from that function. "
-        "sure=false means the same text exists in several places; candidates lists the others.",
+        "sure=false means the same text exists in several places; candidates lists the others. `limited` = more lines matched than `limit`; raise it or send fewer lines.",
         {"log": {"type": "string", "minLength": 1, "maxLength": 200000,
                  "description": "Log text, several lines (the last ~50-200 lines before the problem work best)"},
          "limit": integer(1, 500)}, ["log"]),
@@ -86,8 +102,9 @@ TOOLS = {
         "boot's full driver load order.",
         {"path": {"type": "string", "minLength": 1, "maxLength": 1024,
                   "description": "Path of the log file on this computer"},
-         "log": {"type": "string", "minLength": 1, "maxLength": 2000000,
-                 "description": "Log text, when there is no file"},
+         "log": {"type": "string", "minLength": 1, "maxLength": 900000,
+                 "description": "Log text, when there is no file (a request is at most 1 MB: pass `path` for "
+                                "anything longer)"},
          "tail": integer(1, 400), "around": integer(1, 10**8), "window": integer(1, 200),
          "boot": integer(1, 10000),
          "marker": {"type": "string", "minLength": 1, "maxLength": 200,
@@ -185,7 +202,18 @@ class Server:
 
     def call(self, name, args):
         if name == "list_platforms":
-            return [{k: p.get(k) for k in ("name", "indexed", "dbBytes")} for p in platforms.list_all(self.data)]
+            rows = []
+            for p in platforms.list_all(self.data):
+                index = p.get("index") or {}
+                row = {"name": p.get("name"), "indexed": p.get("indexed"), "dbBytes": p.get("dbBytes"),
+                       "createdAt": index.get("createdAt"), "gitHead": index.get("gitHead"),
+                       "currentHead": p.get("currentHead"), "stale": p.get("stale", False),
+                       "behind": p.get("behind"), "orderSource": index.get("orderSource"),
+                       "indexing": p.get("indexing", False)}
+                if p.get("error"):
+                    row["error"] = p["error"]
+                rows.append({k: v for k, v in row.items() if v is not None})
+            return rows
         flow = self.flow(args.pop("platform", None))
         try:
             return self.query(flow, name, args)
@@ -213,6 +241,10 @@ class Server:
             return flow.read_code(args.get("node"), args.get("file"), args.get("start"), args.get("end"))
         if name == "index_stats":
             return flow.stats()
+        if name == "boot_paths":
+            return flow.boot_paths(args["node"], args.get("phase", ""), bool(args.get("guess", 0)))
+        if name == "search_files":
+            return flow.find_files(args["q"])
         if name == "map_log":
             result = flow.map_log(args["log"], args.get("limit", 200))
             for item in result["lines"]:
