@@ -66,12 +66,15 @@ try {
     $launcher = @{
         'agents-cfg-manager' = @('Run-Agents-Cfg-Manager.bat', 'Run-Agents-Cfg-Manager-Web.bat')
         'git-ref-manager' = @('Run-Git-Ref-Manager.bat', 'Run-Git-Ref-Manager-Web.bat')
+        'kvm-scope' = @('Run-CLI.bat', 'Run-MCP.bat', 'Run-Service.bat', 'Run-Web.bat', 'find-python.bat',
+            'standalone_update.py', 'ui/tb-standalone-update.js')
         'build-runner' = @('Run-CLI.bat', 'Run-Web.bat')
         'code-flow' = @('Run-CLI.bat', 'Run-MCP.bat', 'Run-Web.bat', 'find-python.bat', 'mcp_server.py',
             'standalone_update.py', 'ui/tb-standalone-update.js', 'rules/edk2.json')
         'hlk-viewer' = @('Launch-HLK.ps1', 'HLK-Web.ps1')
         'key-manager' = @('run_windows.bat')
         'script-editor' = @('Run-Script-Editor.bat', 'Launch-SE.ps1', 'Script-Web.ps1')
+        'swb-list' = @('Run-CLI.bat', 'Run-Web.bat', 'find-python.bat', 'standalone_update.py', 'ui/tb-standalone-update.js')
     }
     Install-ToolRelease $store $tool $offer {
         foreach ($file in @('Standalone-Update.ps1', 'Tool-Updates.ps1') + $launcher[$tool.Id]) {
